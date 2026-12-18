@@ -44,8 +44,11 @@ type Node struct {
 	Status         NodeStatus `json:"status"`
 	LastSeenAt     *time.Time `json:"lastSeenAt,omitempty"`
 	LastCursor     int64      `json:"lastCursor"` // highest change cursor this node has acknowledged
-	RegisteredAt   time.Time  `json:"registeredAt"`
-	UpdatedAt      time.Time  `json:"updatedAt"`
+	// LastPushSeq is the highest node sequence number the gateway has settled
+	// for this node. The next change the node pushes must carry LastPushSeq+1.
+	LastPushSeq  int64     `json:"lastPushSeq"`
+	RegisteredAt time.Time `json:"registeredAt"`
+	UpdatedAt    time.Time `json:"updatedAt"`
 }
 
 // CanPush reports whether the node is permitted to submit changes.
@@ -93,6 +96,28 @@ type Change struct {
 	// the last-write-wins strategy, and never trusted for ordering the log —
 	// edge clocks drift, so the authoritative order is the server cursor.
 	UpdatedAt time.Time `json:"updatedAt"`
+	// Seq is the node's own counter for its outgoing changes: 1, 2, 3, ...
+	// with no gaps. The gateway settles a node's changes strictly in this
+	// order; a change that arrives after a gap is held until the missing one
+	// arrives.
+	Seq int64 `json:"seq"`
+	// SchemaVersion is the version of the payload's shape for ResourceType.
+	// Omitted (0) means version 1, the only version that existed before the
+	// field was added.
+	SchemaVersion int `json:"schemaVersion,omitempty"`
+	// Scope tags say which sites (or other partitions) this change belongs to,
+	// e.g. {"site":"KAM-01"}. Pull hands a change only to nodes whose scope
+	// rows match one of its tags. Required: an untagged change could never be
+	// delivered to anyone.
+	Scope map[string]string `json:"scope,omitempty"`
+}
+
+// EffectiveSchemaVersion is SchemaVersion with the omitted value read as 1.
+func (c Change) EffectiveSchemaVersion() int {
+	if c.SchemaVersion == 0 {
+		return 1
+	}
+	return c.SchemaVersion
 }
 
 // Normalize trims and lowercases the identity fields so that "Invoice" and
@@ -101,7 +126,28 @@ func (c *Change) Normalize() {
 	c.ResourceType = strings.ToLower(strings.TrimSpace(c.ResourceType))
 	c.ResourceID = strings.TrimSpace(c.ResourceID)
 	c.ChangeID = strings.TrimSpace(c.ChangeID)
+	if len(c.Scope) > 0 {
+		norm := make(map[string]string, len(c.Scope))
+		for k, v := range c.Scope {
+			k, v = strings.ToLower(strings.TrimSpace(k)), strings.TrimSpace(v)
+			if k == "" || v == "" {
+				continue
+			}
+			norm[k] = v
+		}
+		c.Scope = norm
+	}
 }
+
+// ScopeTag is one scope row for a node, e.g. {key: "site", value: "KAM-01"}.
+// A value of "*" matches every value of that key.
+type ScopeTag struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+// ScopeWildcard as a node scope value matches any value of its key.
+const ScopeWildcard = "*"
 
 // ChangeOutcome is the per-item result the gateway returns for a pushed change.
 type ChangeOutcome string
@@ -118,8 +164,16 @@ const (
 	// human. The central record is unchanged.
 	OutcomeConflictPending ChangeOutcome = "conflict_pending"
 	// OutcomeRejected means the change was refused (stale under server-wins,
-	// suspended node, invalid payload).
+	// suspended node, invalid payload, unknown resource type).
 	OutcomeRejected ChangeOutcome = "rejected"
+	// OutcomeUpgradeRequired means the change's schemaVersion is one the
+	// gateway does not accept for its resource type and no translator could
+	// convert it. The node must upgrade and send the edit as a new change.
+	OutcomeUpgradeRequired ChangeOutcome = "upgrade_required"
+	// OutcomeHeldOutOfOrder means the change's seq is past the next expected
+	// one: an earlier change from the node is missing. Nothing was recorded;
+	// the node must send the missing change and then resend this one.
+	OutcomeHeldOutOfOrder ChangeOutcome = "held_out_of_order"
 )
 
 // PushResult is the outcome for a single submitted change.
@@ -130,6 +184,13 @@ type PushResult struct {
 	Cursor     int64         `json:"cursor,omitempty"`     // log position, for the node's watermark
 	ConflictID string        `json:"conflictId,omitempty"` // set when a conflict was recorded
 	Reason     string        `json:"reason,omitempty"`
+	Seq        int64         `json:"seq,omitempty"` // the change's node sequence number, echoed
+	// ExpectedSeq is set on held_out_of_order (and on a reused seq): the seq
+	// the gateway is waiting for from this node.
+	ExpectedSeq int64 `json:"expectedSeq,omitempty"`
+	// SchemaVersion is the version the change was stored at, after any
+	// translation.
+	SchemaVersion int `json:"schemaVersion,omitempty"`
 }
 
 // LogEntry is one applied change in the append-only federation log. Nodes pull
@@ -144,6 +205,10 @@ type LogEntry struct {
 	Payload      json.RawMessage `json:"payload,omitempty"`
 	OriginNodeID string          `json:"originNodeId"`
 	AppliedAt    time.Time       `json:"appliedAt"`
+	// SchemaVersion is the payload's shape version for ResourceType.
+	SchemaVersion int `json:"schemaVersion"`
+	// Scope is the change's scope tags; pull uses them to pick recipients.
+	Scope map[string]string `json:"scope"`
 }
 
 // ConflictState is the lifecycle of a parked conflict.
@@ -185,6 +250,10 @@ type Conflict struct {
 	ResolvedBy     string          `json:"resolvedBy,omitempty"`
 	ResolvedAt     *time.Time      `json:"resolvedAt,omitempty"`
 	DetectedAt     time.Time       `json:"detectedAt"`
+	// SchemaVersion and Scope come from the parked change, so a resolution
+	// that applies the node's side writes a log entry nodes can receive.
+	SchemaVersion int               `json:"schemaVersion"`
+	Scope         map[string]string `json:"scope"`
 }
 
 // Strategy is the automatic conflict-resolution policy.

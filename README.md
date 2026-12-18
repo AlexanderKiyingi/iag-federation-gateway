@@ -50,17 +50,44 @@ nonsense gets it stored faithfully.
 It is also not a message broker or an API gateway: nothing routes *through* it
 to another service.
 
-## Conflict strategies
+## Conflict policy per resource type
 
-`CONFLICT_STRATEGY` selects the automatic policy. An invalid value fails at
-boot rather than silently degrading to a different merge policy.
+Each resource type has its own policy, kept in code as a reviewable Go map:
+`DefaultPolicies` in [`internal/federation/policy.go`](internal/federation/policy.go).
+A change for a type that is not in the table is **rejected** with a reason that
+names the type. The table is checked at boot and by the test suite.
+
+| Resource type | Strategy | Schema versions |
+|---|---|---|
+| `payment` | `manual` | 1 |
+| `approval` | `manual` | 1 |
+| `note` | `last_write_wins` | 1 |
+| `measurement` | `last_write_wins` | 1 |
+
+The strategies:
 
 | Strategy | Behaviour | Use when |
 |---|---|---|
-| `last_write_wins` *(default)* | Later edit stamp wins; **ties keep the server** so the result does not depend on arrival order | Edits are naturally time-ordered |
+| `last_write_wins` | Later edit stamp wins; **ties keep the server** so the result does not depend on arrival order | Notes, readings, measurements |
 | `server_wins` | Always keep the central record, reject the node's change | The centre owns the record |
 | `node_wins` | Always apply the node's change | The edge is the system of record (e.g. physical stock counts) |
-| `manual` | Park every conflict for a human; nothing is lost and nothing is guessed | Correctness matters more than throughput |
+| `manual` | Park every conflict for a human; nothing is lost and nothing is guessed | Money and approvals |
+
+**Adding a type:** add one line to `DefaultPolicies` in a PR, e.g.
+`"stock_count": {Strategy: models.StrategyNodeWins, Versions: []int{1}},`.
+Pick the strategy by what a wrong automatic merge would cost.
+
+`CONFLICT_STRATEGY` is retired. If it is still set, the service logs a warning
+and ignores it.
+
+### Schema versions
+
+Each change may carry `schemaVersion` (omitted means `1`). A version the type
+does not accept gets the outcome `upgrade_required`, unless the type has a
+`Translator` that up-converts it (`NoopTranslator` relabels an old version
+whose shape still fits; `TranslatorFunc` converts it). When a type's payload
+changes shape, add the new version to `Versions` and either add a translator
+for the old one or drop it.
 
 Two refinements apply regardless of strategy:
 
@@ -82,6 +109,8 @@ All `/v1` routes require a Bearer token with `aud=iag.federation-gateway`.
 | `GET` | `/v1/nodes`, `/v1/nodes/:nodeId` | `federation.view` |
 | `PATCH` | `/v1/nodes/:nodeId/status` | `federation.manage` |
 | `DELETE` | `/v1/nodes/:nodeId/owner` | `federation.manage` |
+| `GET` | `/v1/nodes/:nodeId/scope` | `federation.view` |
+| `PUT` | `/v1/nodes/:nodeId/scope` | `federation.manage` |
 | `POST` | `/v1/sync/push` | `federation.sync` |
 | `GET` | `/v1/sync/pull?nodeId=&cursor=&limit=` | `federation.sync` |
 | `POST` | `/v1/sync/ack` | `federation.sync` |
@@ -121,6 +150,25 @@ id for a service account (`client:<client_id>`), otherwise its subject
 - A verified token with neither a subject nor a client id cannot register or
   sync (`403`).
 
+### Node scope
+
+A node receives on pull only the changes for its own scope. Its scope is a set
+of `(key, value)` rows in `federation_node_scope`, e.g. `site=KAM-01`, set by an
+operator:
+
+```http
+PUT /v1/nodes/depot-kam-01/scope
+{"scope": [{"key": "site", "value": "KAM-01"}]}
+```
+
+The list replaces the node's scope; `[]` clears it. A change is delivered to a
+node when **any** of the change's scope tags matches one of the node's rows. A
+row with value `*` matches every value of its key (`site=*` sees all sites). A
+node with no scope rows receives nothing.
+
+Every pushed change must carry scope tags (`"scope": {"site": "KAM-01"}`);
+a change without them is rejected, because it could never be delivered.
+
 ### Push
 
 ```json
@@ -129,21 +177,41 @@ id for a service account (`client:<client_id>`), otherwise its subject
   "changes": [
     {
       "changeId": "3f1c…",
-      "resourceType": "delivery_note",
-      "resourceId": "dn-1",
+      "seq": 42,
+      "resourceType": "measurement",
+      "resourceId": "moisture-77",
       "op": "upsert",
       "baseRevision": 4,
+      "schemaVersion": 1,
+      "scope": {"site": "KAM-01"},
       "updatedAt": "2026-08-16T10:00:00Z",
-      "payload": {"qty": 10}
+      "payload": {"moisturePct": 11.5}
     }
   ]
 }
 ```
 
 Each change gets its own result: `applied`, `duplicate`, `conflict_resolved`,
-`conflict_pending` or `rejected`. A push is a batch for transport efficiency,
+`conflict_pending`, `rejected`, `upgrade_required` or `held_out_of_order`. A push is a batch for transport efficiency,
 **not** an atomic unit — one parked conflict must not roll back the changes
 that merged cleanly, so partial success is the normal outcome.
+
+**Order.** `seq` is the node's own counter for its changes: 1, 2, 3, … with no
+gaps. The gateway keeps the last settled seq per node (`lastPushSeq` on the
+node) and settles a node's changes strictly in seq order, whatever order the
+batch lists them in (results come back in the batch's order).
+
+- `seq = lastPushSeq + 1`: settled. Every final outcome (`applied`,
+  `conflict_*`, `rejected` by policy, `upgrade_required`) moves `lastPushSeq`
+  on and is recorded under the `changeId`.
+- `seq > lastPushSeq + 1`: `held_out_of_order`, with `expectedSeq`. Nothing is
+  recorded; every later change waits too. Send the missing change, then resend.
+- A `changeId` already settled: `duplicate`, the stored result, whatever its
+  `seq`.
+- `seq <= lastPushSeq` under a new `changeId`, or no `seq`: `rejected`, not
+  recorded.
+
+A node's first change is seq 1.
 
 ## Configuration
 
@@ -154,7 +222,6 @@ that merged cleanly, so partial success is the normal outcome.
 | `JWT_ISSUER`, `JWKS_URL` | `http://localhost:3001` | Point `JWKS_URL` at the private network; `JWT_ISSUER` must stay the public issuer string that auth signs into `iss` |
 | `AUDIENCE` | `iag.federation-gateway` | Must appear in auth's `USER_TOKEN_AUDIENCES` |
 | `SERVICE_CLIENT_ID` / `SERVICE_CLIENT_SECRET` | `iag-federation-gateway` | Must match the entry in auth's `SERVICE_CLIENT_SECRETS_JSON` |
-| `CONFLICT_STRATEGY` | `last_write_wins` | See above |
 | `MAX_PUSH_BATCH` / `MAX_PULL_BATCH` | `200` / `500` | Bounds lock-hold and response size |
 | `AUTO_MIGRATE` | `true` | Must be `false` in production |
 | `EVENT_BUS_ENABLED`, `KAFKA_BROKERS` | off | Events drop silently when disabled |
@@ -169,7 +236,20 @@ TEST_DATABASE_URL=postgres://... go test ./internal/store/...   # real schema + 
 The store tests skip without `TEST_DATABASE_URL`, so CI without Postgres stays
 green. They cover migration idempotency, the push/pull round-trip, `changeId`
 replay, conflict park-then-resolve, transactional outbox writes, suspended-node
-blocking, cursor monotonicity, deletes and node binding (first registration
-binds, other principals refused, legacy rows bound on re-register, release).
+blocking, cursor monotonicity, deletes, node binding (first registration
+binds, other principals refused, legacy rows bound on re-register, release),
+scope-filtered pull, node scope admin, seq gaps held until filled, and the
+per-type policies.
+
+## Migrations
+
+`AUTO_MIGRATE` must be `false` in production, so each new file in
+`db/migrations` is applied out of band **before** the code that needs it is
+deployed (`go run ./cmd/migrate`, or the SQL file by hand).
+
+- `0003_scope_seq_schema_version` adds `federation_node_scope`,
+  `federation_nodes.last_push_seq`, and `scope` + `schema_version` on
+  `federation_log` and `federation_conflicts`. Log entries from before it have
+  an empty scope and are no longer handed out by pull.
 
 Registry: [`subrepos.json`](../../subrepos.json)

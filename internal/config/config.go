@@ -13,7 +13,6 @@ import (
 
 	"github.com/alvor-technologies/iag-platform-go/corsenv"
 	"github.com/alvor-technologies/iag-platform-go/runtimeenv"
-	"github.com/iag/federation-gateway/internal/models"
 )
 
 type Config struct {
@@ -34,9 +33,6 @@ type Config struct {
 
 	CORSOrigin  string
 	AutoMigrate bool
-
-	// ConflictStrategy is the default automatic resolution policy.
-	ConflictStrategy models.Strategy
 
 	// MaxPushBatch caps how many changes one push may carry. A push is applied
 	// in a single transaction, so an unbounded batch would hold row locks for
@@ -73,9 +69,6 @@ func Load() (Config, error) {
 		CORSOrigin:  corsenv.Allowlist(corsenv.DefaultDevOrigins),
 		AutoMigrate: envOr("AUTO_MIGRATE", "true") != "false",
 
-		ConflictStrategy: models.Strategy(strings.ToLower(strings.TrimSpace(
-			envOr("CONFLICT_STRATEGY", string(models.StrategyLastWriteWins))))),
-
 		MaxPushBatch: intOr("MAX_PUSH_BATCH", 200),
 		MaxPullBatch: intOr("MAX_PULL_BATCH", 500),
 
@@ -97,11 +90,6 @@ func (c Config) Validate() error {
 	}
 	if c.JWKSURL == "" {
 		return fmt.Errorf("JWKS_URL is required")
-	}
-	// A bad strategy string must fail at boot, not silently degrade to a
-	// different merge policy — that would corrupt data quietly.
-	if !c.ConflictStrategy.Valid() {
-		return fmt.Errorf("CONFLICT_STRATEGY %q is invalid (last_write_wins|server_wins|node_wins|manual)", c.ConflictStrategy)
 	}
 	if c.MaxPushBatch <= 0 {
 		return fmt.Errorf("MAX_PUSH_BATCH must be positive")

@@ -3,19 +3,16 @@ package config
 import (
 	"strings"
 	"testing"
-
-	"github.com/iag/federation-gateway/internal/models"
 )
 
 func baseConfig() Config {
 	return Config{
-		DatabaseURL:      "postgres://localhost/db",
-		Audience:         "iag.federation-gateway",
-		JWKSURL:          "http://localhost:3001/.well-known/jwks.json",
-		ConflictStrategy: models.StrategyLastWriteWins,
-		MaxPushBatch:     200,
-		MaxPullBatch:     500,
-		CORSOrigin:       "https://example.com",
+		DatabaseURL:  "postgres://localhost/db",
+		Audience:     "iag.federation-gateway",
+		JWKSURL:      "http://localhost:3001/.well-known/jwks.json",
+		MaxPushBatch: 200,
+		MaxPullBatch: 500,
+		CORSOrigin:   "https://example.com",
 	}
 }
 
@@ -25,18 +22,13 @@ func TestValidate_acceptsSaneConfig(t *testing.T) {
 	}
 }
 
-// A typo in CONFLICT_STRATEGY must stop the boot. Silently falling back to a
-// different merge policy would corrupt data in a way nobody would notice until
-// records had already diverged.
-func TestValidate_rejectsUnknownStrategy(t *testing.T) {
-	c := baseConfig()
-	c.ConflictStrategy = models.Strategy("lastwritewins")
-	err := c.Validate()
-	if err == nil {
-		t.Fatal("expected an invalid strategy to be rejected")
-	}
-	if !strings.Contains(err.Error(), "CONFLICT_STRATEGY") {
-		t.Errorf("error should name the offending variable, got: %v", err)
+// CONFLICT_STRATEGY was replaced by the per-resource-type policy table. A
+// value left on a host must not stop the boot; main logs that it is ignored.
+func TestLoad_ignoresRetiredConflictStrategy(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://x/y")
+	t.Setenv("CONFLICT_STRATEGY", "whatever")
+	if _, err := Load(); err != nil {
+		t.Fatalf("a leftover CONFLICT_STRATEGY must not fail the boot: %v", err)
 	}
 }
 

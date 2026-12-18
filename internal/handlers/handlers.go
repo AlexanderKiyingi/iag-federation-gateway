@@ -16,6 +16,7 @@ import (
 	"github.com/iag/federation-gateway/internal/auth"
 	"github.com/iag/federation-gateway/internal/config"
 	"github.com/iag/federation-gateway/internal/events"
+	"github.com/iag/federation-gateway/internal/federation"
 	"github.com/iag/federation-gateway/internal/models"
 	"github.com/iag/federation-gateway/internal/outbox"
 	"github.com/iag/federation-gateway/internal/store"
@@ -27,6 +28,9 @@ type API struct {
 	Store  *store.Store
 	Events *events.Bus
 	Outbox *outbox.Store
+	// Policies is the per-resource-type conflict policy table. Nil means
+	// federation.DefaultPolicies.
+	Policies federation.Policies
 
 	// getNode looks a node up for the ownership check. Nil means Store.GetNode;
 	// tests swap it out so the binding rules can be exercised without Postgres.
@@ -82,6 +86,13 @@ func (a *API) authorizeNode(c *gin.Context, nodeID string) bool {
 	return true
 }
 
+func (a *API) policies() federation.Policies {
+	if a.Policies == nil {
+		return federation.DefaultPolicies
+	}
+	return a.Policies
+}
+
 func (a *API) Health(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "ok", "service": a.Cfg.ServiceName})
 }
@@ -105,7 +116,7 @@ func (a *API) Status(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"service":          a.Cfg.ServiceName,
-		"conflictStrategy": string(a.Cfg.ConflictStrategy),
+		"conflictPolicies": a.policies().Describe(),
 		"stats":            stats,
 	})
 }
@@ -221,6 +232,56 @@ func (a *API) ReleaseNode(c *gin.Context) {
 	c.JSON(http.StatusOK, node)
 }
 
+// ------------------------------------------------------------------ node scope
+
+type nodeScopeRequest struct {
+	Scope []models.ScopeTag `json:"scope"`
+}
+
+// GetNodeScope lists the scope rows that decide what a node receives on pull.
+func (a *API) GetNodeScope(c *gin.Context) {
+	nodeID := c.Param("nodeId")
+	tags, err := a.Store.ListNodeScope(c.Request.Context(), nodeID)
+	if errors.Is(err, store.ErrNotFound) {
+		apierr.NotFound(c, "node not found")
+		return
+	}
+	if err != nil {
+		apierr.Internal(c, "list node scope failed")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"nodeId": nodeID, "scope": tags, "count": len(tags)})
+}
+
+// SetNodeScope replaces a node's scope rows. Operator action
+// (federation.manage): a node must not widen its own view of other sites'
+// data. An empty list leaves the node receiving nothing.
+func (a *API) SetNodeScope(c *gin.Context) {
+	var req nodeScopeRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		apierr.BadRequest(c, "invalid JSON body")
+		return
+	}
+	if req.Scope == nil {
+		apierr.BadRequest(c, `scope is required, e.g. {"scope":[{"key":"site","value":"KAM-01"}]}; send [] to clear it`)
+		return
+	}
+	nodeID := c.Param("nodeId")
+	tags, err := a.Store.SetNodeScope(c.Request.Context(), nodeID, req.Scope)
+	switch {
+	case errors.Is(err, store.ErrInvalidScope):
+		apierr.BadRequest(c, err.Error())
+		return
+	case errors.Is(err, store.ErrNotFound):
+		apierr.NotFound(c, "node not found")
+		return
+	case err != nil:
+		apierr.Internal(c, "set node scope failed")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"nodeId": nodeID, "scope": tags, "count": len(tags)})
+}
+
 // ------------------------------------------------------------------ sync
 
 type pushRequest struct {
@@ -253,7 +314,7 @@ func (a *API) Push(c *gin.Context) {
 		return
 	}
 
-	results, err := a.Store.ApplyPush(c.Request.Context(), req.NodeID, req.Changes, a.Cfg.ConflictStrategy, a.Outbox)
+	results, err := a.Store.ApplyPush(c.Request.Context(), req.NodeID, req.Changes, a.policies(), a.Outbox)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		apierr.NotFound(c, "node is not registered; call POST /v1/nodes/register first")

@@ -22,6 +22,7 @@ import (
 	"github.com/iag/federation-gateway/internal/config"
 	"github.com/iag/federation-gateway/internal/db"
 	"github.com/iag/federation-gateway/internal/events"
+	"github.com/iag/federation-gateway/internal/federation"
 	"github.com/iag/federation-gateway/internal/handlers"
 	"github.com/iag/federation-gateway/internal/middleware"
 	"github.com/iag/federation-gateway/internal/migrate"
@@ -39,6 +40,16 @@ func main() {
 	if err != nil {
 		slog.Error("config", "err", err)
 		os.Exit(1)
+	}
+	// The per-type policy table is code; a bad entry must stop the boot rather
+	// than change merge behaviour quietly.
+	if err := federation.DefaultPolicies.Validate(); err != nil {
+		slog.Error("conflict policy table", "err", err)
+		os.Exit(1)
+	}
+	if v := strings.TrimSpace(os.Getenv("CONFLICT_STRATEGY")); v != "" {
+		slog.Warn("CONFLICT_STRATEGY is retired and ignored; conflict policy is per resource type (internal/federation/policy.go)",
+			"value", v)
 	}
 
 	ctx, cancelApp := context.WithCancel(context.Background())
@@ -126,7 +137,7 @@ func main() {
 		slog.Info("federation-gateway listening",
 			"addr", cfg.Addr,
 			"audience", cfg.Audience,
-			"conflictStrategy", string(cfg.ConflictStrategy),
+			"conflictPolicies", len(federation.DefaultPolicies),
 		)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			listenErr <- err

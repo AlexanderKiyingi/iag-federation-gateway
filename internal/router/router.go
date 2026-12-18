@@ -65,6 +65,10 @@ func New(opts Options) *gin.Engine {
 	// Clearing a node's owner binding lets it re-register under new
 	// credentials. Sync, pull and ack only work for the node's own principal.
 	v1.DELETE("/nodes/:nodeId/owner", auth.RequirePerm(models.PermManage), api.ReleaseNode)
+	// Scope decides which changes a node receives on pull. Setting it is an
+	// operator action: a node must not widen its own view.
+	v1.GET("/nodes/:nodeId/scope", auth.RequirePerm(models.PermView), api.GetNodeScope)
+	v1.PUT("/nodes/:nodeId/scope", auth.RequirePerm(models.PermManage), api.SetNodeScope)
 
 	// Replication.
 	v1.POST("/sync/push", auth.RequirePerm(models.PermSync), api.Push)
