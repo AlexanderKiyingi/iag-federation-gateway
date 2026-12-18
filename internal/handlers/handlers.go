@@ -20,6 +20,7 @@ import (
 	"github.com/iag/federation-gateway/internal/events"
 	"github.com/iag/federation-gateway/internal/federation"
 	"github.com/iag/federation-gateway/internal/livepull"
+	"github.com/iag/federation-gateway/internal/middleware"
 	"github.com/iag/federation-gateway/internal/models"
 	"github.com/iag/federation-gateway/internal/outbox"
 	"github.com/iag/federation-gateway/internal/store"
@@ -68,6 +69,9 @@ func callerPrincipal(c *gin.Context) string {
 // credentials releases the binding (DELETE /v1/nodes/:nodeId/owner) and lets
 // the node re-register.
 func (a *API) authorizeNode(c *gin.Context, nodeID string) bool {
+	if !nodeClaimAllows(c, nodeID) {
+		return false
+	}
 	principal := callerPrincipal(c)
 	if principal == "" {
 		return false
@@ -94,6 +98,21 @@ func (a *API) authorizeNode(c *gin.Context, nodeID string) bool {
 		return false
 	}
 	return true
+}
+
+// nodeClaimAllows enforces a site-node token's node_id claim: such a token
+// may register, push, pull and ack only as exactly that node. It writes a 403
+// and reports false for any other nodeId. Tokens without the claim (admins,
+// ordinary service clients) pass, and the ownership binding decides.
+func nodeClaimAllows(c *gin.Context, nodeID string) bool {
+	nc := middleware.NodeClaims(c)
+	if !nc.IsNode() || nc.NodeID == nodeID {
+		return true
+	}
+	apierr.WriteWith(c, http.StatusForbidden, apierr.CodeForbidden,
+		"this token was issued to node "+nc.NodeID+" and cannot act as another node",
+		gin.H{"tokenNodeId": nc.NodeID})
+	return false
 }
 
 func (a *API) policies() federation.Policies {
@@ -153,13 +172,17 @@ func (a *API) RegisterNode(c *gin.Context) {
 		apierr.BadRequest(c, "nodeId is required")
 		return
 	}
+	if !nodeClaimAllows(c, req.NodeID) {
+		return
+	}
 	principal := callerPrincipal(c)
 	if principal == "" {
 		return
 	}
+	// A site claim is recorded on the node and becomes its claim scope row.
 	node, err := a.Store.RegisterNode(c.Request.Context(), models.Node{
 		NodeID: req.NodeID, Name: strings.TrimSpace(req.Name), Kind: strings.TrimSpace(req.Kind),
-		OwnerPrincipal: principal,
+		OwnerPrincipal: principal, Site: middleware.NodeClaims(c).Site,
 	})
 	if errors.Is(err, store.ErrNodeOwnedByOther) {
 		apierr.Forbidden(c, "node is registered to a different principal")
@@ -439,7 +462,7 @@ func (a *API) Pull(c *gin.Context) {
 	if wait > 0 {
 		wait = a.extendDeadlines(c, wait)
 	}
-	entries, err := a.pullWaiting(c.Request.Context(), after, limit, nodeID, wait)
+	entries, err := a.pullWaiting(c.Request.Context(), after, limit, nodeID, middleware.NodeClaims(c).Site, wait)
 	if err != nil {
 		if c.Request.Context().Err() != nil {
 			// The client went away; there is no one to answer.
@@ -517,10 +540,15 @@ func (a *API) extendDeadlines(c *gin.Context, wait time.Duration) time.Duration 
 
 // pullWaiting reads the node's page and, while it is empty, waits for the log
 // to grow (or polls, if the listener is down) until wait has passed.
-func (a *API) pullWaiting(ctx context.Context, after int64, limit int, nodeID string, wait time.Duration) ([]models.LogEntry, error) {
+//
+// claimSite is the token's site claim: the node then sees that site plus the
+// scope rows an operator added, never another site on its own say-so.
+func (a *API) pullWaiting(ctx context.Context, after int64, limit int, nodeID, claimSite string, wait time.Duration) ([]models.LogEntry, error) {
 	pull := a.pullFn
 	if pull == nil {
-		pull = a.Store.Pull
+		pull = func(ctx context.Context, after int64, limit int, nodeID string) ([]models.LogEntry, error) {
+			return a.Store.PullScoped(ctx, after, limit, nodeID, claimSite)
+		}
 	}
 	if wait <= 0 {
 		return pull(ctx, after, limit, nodeID)

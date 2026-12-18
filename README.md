@@ -161,6 +161,21 @@ id for a service account (`client:<client_id>`), otherwise its subject
 - A verified token with neither a subject nor a client id cannot register or
   sync (`403`).
 
+**Site-node tokens.** iag-authentication issues each enrolled site node a
+token with `node_id` (e.g. `DEPOT-1`) and `site` (e.g. `KAM-01`) claims
+(`internal/platformauth.NodeClaims`).
+
+- With `node_id`, register, push, pull and ack must name exactly that node; any
+  other `nodeId` gets `403`. The ownership binding above still applies too.
+- With `site`, registration records it on the node (`site`) and writes it as
+  the node's **claim** scope row (`source: "claim"`), replacing an earlier
+  claim row. Operator rows from the scope PUT have `source: "admin"` and are
+  never touched by registration; the PUT replaces only admin rows.
+- A pull with a `site` claim sees that site plus the operator's admin rows,
+  nothing else: a claim row left over for another site is ignored.
+- Tokens without `node_id` (admins, existing service clients) behave as before,
+  and a pull without a `site` claim uses every scope row.
+
 ### Node scope
 
 A node receives on pull only the changes for its own scope. Its scope is a set
@@ -375,5 +390,9 @@ deployed (`go run ./cmd/migrate`, or the SQL file by hand).
   `error_code` to `federation_changes`, and `user_id` to
   `federation_conflicts`. All nullable; apply before deploying the appliers
   code (push, pull and replays read and write them).
+- `0005_node_site_claim` adds `federation_nodes.site` and
+  `federation_node_scope.source` (`admin` | `claim`, existing rows `admin`).
+  Apply before deploying the node-claim code (node and scope queries read
+  them).
 
 Registry: [`subrepos.json`](../../subrepos.json)

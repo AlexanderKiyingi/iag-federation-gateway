@@ -17,6 +17,7 @@ import (
 	"github.com/iag/federation-gateway/internal/livepull"
 	"github.com/iag/federation-gateway/internal/middleware"
 	"github.com/iag/federation-gateway/internal/models"
+	"github.com/iag/federation-gateway/internal/platformauth"
 	"github.com/iag/federation-gateway/internal/store"
 	"github.com/iag/federation-gateway/internal/testdb"
 )
@@ -37,6 +38,7 @@ type liveRig struct {
 type liveOptions struct {
 	noListener             bool
 	readTimeout, writeTime time.Duration
+	nodeClaims             platformauth.NodeClaims
 }
 
 func newLiveRig(t *testing.T, opts liveOptions) *liveRig {
@@ -82,6 +84,7 @@ func newLiveRig(t *testing.T, opts liveOptions) *liveRig {
 	r := gin.New()
 	r.Use(func(c *gin.Context) {
 		middleware.SetClaims(c, serviceClaims("kam"))
+		middleware.SetNodeClaims(c, opts.nodeClaims)
 		c.Next()
 		rig.finished <- struct{}{}
 	})
@@ -268,5 +271,20 @@ func TestHeldPullPollsWhenTheListenerIsDown(t *testing.T) {
 	}
 	if lag := r.at.Sub(pushedAt); lag > livepull.FallbackPoll+time.Second {
 		t.Fatalf("polling pull answered %s after the push", lag)
+	}
+}
+
+// The pull handler hands the token's site claim to the store: kam's operator
+// scope is site=KAM-01, its token says MBA-02, so it sees both and nothing
+// else.
+func TestPullUsesTheTokensSiteClaim(t *testing.T) {
+	rig := newLiveRig(t, liveOptions{nodeClaims: platformauth.NodeClaims{NodeID: "kam", Site: "MBA-02"}})
+	rig.api.pullFn = nil // the real store call, with the claim
+	rig.push("MBA-02")
+	rig.push("JIN-03")
+	rig.push("KAM-01")
+	r := recv(t, rig.pull(context.Background(), "cursor=0"), 5*time.Second)
+	if r.page.Count != 2 || r.page.Items[0].Scope["site"] != "MBA-02" || r.page.Items[1].Scope["site"] != "KAM-01" {
+		t.Fatalf("page = %+v, want MBA-02 (claim) and KAM-01 (operator)", r.page)
 	}
 }
