@@ -114,6 +114,18 @@ type Change struct {
 	// rows match one of its tags. Required: an untagged change could never be
 	// delivered to anyone.
 	Scope map[string]string `json:"scope,omitempty"`
+	// UserID is the user who made the change at the site. A type applied
+	// through its owning service requires it: the service records the change
+	// as that user (X-On-Behalf-Of).
+	UserID string `json:"userId,omitempty"`
+	// ParentChangeID names an earlier change from the same node this one
+	// depends on (a payment against a collection). If the parent was rejected
+	// this change is rejected too (parent_rejected); while the parent is not
+	// settled, this change is held.
+	ParentChangeID string `json:"parentChangeId,omitempty"`
+	// NodeID is the pushing node, set by the gateway (never read from the
+	// request body).
+	NodeID string `json:"-"`
 }
 
 // EffectiveSchemaVersion is SchemaVersion with the omitted value read as 1.
@@ -130,6 +142,8 @@ func (c *Change) Normalize() {
 	c.ResourceType = strings.ToLower(strings.TrimSpace(c.ResourceType))
 	c.ResourceID = strings.TrimSpace(c.ResourceID)
 	c.ChangeID = strings.TrimSpace(c.ChangeID)
+	c.UserID = strings.TrimSpace(c.UserID)
+	c.ParentChangeID = strings.TrimSpace(c.ParentChangeID)
 	if len(c.Scope) > 0 {
 		norm := make(map[string]string, len(c.Scope))
 		for k, v := range c.Scope {
@@ -184,7 +198,29 @@ const (
 	// one: an earlier change from the node is missing. Nothing was recorded;
 	// the node must send the missing change and then resend this one.
 	OutcomeHeldOutOfOrder ChangeOutcome = "held_out_of_order"
+	// OutcomeRetryLater means the owning service could not take the change
+	// now (it was down, slow or busy). Like a gap it is not final: nothing is
+	// recorded, the seq is not used up, and the node's later changes wait.
+	// The node resends it.
+	OutcomeRetryLater ChangeOutcome = "retry_later"
+	// OutcomeHeldForParent means the change's parentChangeId has not settled
+	// yet (not received, or parked as a conflict). Held like a gap.
+	OutcomeHeldForParent ChangeOutcome = "held_for_parent"
 )
+
+// ReasonParentRejected is the reason on a change rejected because its parent
+// was.
+const ReasonParentRejected = "parent_rejected"
+
+// Applied is what the owning service saved for an applied change: its id and
+// official number replace the node's provisional ones.
+type Applied struct {
+	// By names the service that applied it.
+	By       string          `json:"by,omitempty"`
+	ServerID string          `json:"serverId,omitempty"`
+	Number   string          `json:"number,omitempty"`
+	Data     json.RawMessage `json:"data,omitempty"`
+}
 
 // PushResult is the outcome for a single submitted change.
 type PushResult struct {
@@ -201,6 +237,10 @@ type PushResult struct {
 	// SchemaVersion is the version the change was stored at, after any
 	// translation.
 	SchemaVersion int `json:"schemaVersion,omitempty"`
+	// ErrorCode is the owning service's error code on a change it rejected.
+	ErrorCode string `json:"errorCode,omitempty"`
+	// Applied is set when the owning service applied the change.
+	Applied *Applied `json:"applied,omitempty"`
 }
 
 // LogEntry is one applied change in the append-only federation log. Nodes pull
@@ -219,6 +259,12 @@ type LogEntry struct {
 	SchemaVersion int `json:"schemaVersion"`
 	// Scope is the change's scope tags; pull uses them to pick recipients.
 	Scope map[string]string `json:"scope"`
+	// ChangeID is the node change that produced the entry (empty for entries
+	// written before migration 0004, and for conflict resolutions).
+	ChangeID string `json:"changeId,omitempty"`
+	// Applied is set when the owning service applied the change: other nodes
+	// and the origin see the official id and number.
+	Applied *Applied `json:"applied,omitempty"`
 }
 
 // ConflictState is the lifecycle of a parked conflict.
@@ -264,6 +310,9 @@ type Conflict struct {
 	// that applies the node's side writes a log entry nodes can receive.
 	SchemaVersion int               `json:"schemaVersion"`
 	Scope         map[string]string `json:"scope"`
+	// UserID is the parked change's user, so a resolution in the node's
+	// favour is applied through the owning service as that user.
+	UserID string `json:"userId,omitempty"`
 }
 
 // Strategy is the automatic conflict-resolution policy.

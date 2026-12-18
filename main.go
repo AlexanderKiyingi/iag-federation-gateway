@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	fgdb "github.com/iag/federation-gateway/db"
+	"github.com/iag/federation-gateway/internal/applier"
 	"github.com/iag/federation-gateway/internal/config"
 	"github.com/iag/federation-gateway/internal/db"
 	"github.com/iag/federation-gateway/internal/events"
@@ -89,6 +90,30 @@ func main() {
 		slog.Info("auto-migrate disabled — assuming schema is current")
 	}
 	st := store.New(pool)
+
+	// --- appliers ---
+	// Resource types whose policy declares an applier are sent to their owning
+	// service as the user who made the change, with the gateway's own service
+	// token. None are declared yet; a declared one whose base URL variable is
+	// unset stops the boot rather than quietly keeping its changes here.
+	appliers, err := applier.Build(federation.DefaultPolicies.ApplierSpecs(), os.Getenv,
+		func(audience string) (applier.RequestAuthorizer, error) {
+			if cfg.ServiceClientSecret == "" {
+				return nil, errors.New("SERVICE_CLIENT_SECRET is required to call owning services")
+			}
+			return platformserviceauth.NewClient(platformserviceauth.Options{
+				TokenURL:     cfg.AuthTokenURL,
+				ClientID:     cfg.ServiceClientID,
+				ClientSecret: cfg.ServiceClientSecret,
+				Audience:     audience,
+			}), nil
+		}, cfg.ApplierTimeout)
+	if err != nil {
+		slog.Error("appliers", "err", err)
+		os.Exit(1)
+	}
+	st.Appliers = appliers
+	slog.Info("appliers configured", "count", len(appliers))
 
 	// --- inbound auth ---
 	verifier := platformauth.NewVerifier(cfg.JWKSURL, cfg.JWTIssuer, cfg.Audience)

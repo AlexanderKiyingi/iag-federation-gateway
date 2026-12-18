@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/iag/federation-gateway/internal/applier"
 	"github.com/iag/federation-gateway/internal/models"
 )
 
@@ -22,6 +23,11 @@ type Policy struct {
 	// Translator, when set, up-converts a change whose version is not in
 	// Versions. Nil means no conversion: such a change gets upgrade_required.
 	Translator Translator
+	// Applier, when set, sends a change this gateway decides to apply to the
+	// owning service's API, and the change counts as applied only once that
+	// service has accepted it. Nil keeps the change in the gateway's central
+	// store only. The service's base URL comes from Applier.BaseURLEnv.
+	Applier *applier.Spec
 }
 
 // Policies is the per-resource-type policy table, keyed by the lowercase
@@ -48,6 +54,15 @@ type Policies map[string]Policy
 // older nodes still send the old shape and it can be converted, set a
 // Translator; otherwise drop the old version and those nodes get
 // upgrade_required until they update. The policy test suite checks every entry.
+//
+// To send a type to its owning service instead of keeping it here only, set
+// Applier (the service must accept Idempotency-Key and X-On-Behalf-Of, WP1):
+//
+//	"grn": {Strategy: models.StrategyServerWins, Versions: []int{1}, Applier: &applier.Spec{
+//		Service: "warehouse", BaseURLEnv: "WAREHOUSE_API_URL", Audience: "iag.warehouse",
+//		Path: "/v1/grns", NumberField: "grnNumber"}},
+//
+// The gateway then refuses to boot until the BaseURLEnv variable is set.
 var DefaultPolicies = Policies{
 	// Money and approvals: a wrong automatic merge moves cash or grants
 	// something nobody approved. Park for a human.
@@ -86,8 +101,25 @@ func (p Policies) Validate() error {
 				return fmt.Errorf("policy %q: schema version %d must be 1 or more", name, v)
 			}
 		}
+		if pol.Applier != nil {
+			if err := pol.Applier.Validate(); err != nil {
+				return fmt.Errorf("policy %q: %w", name, err)
+			}
+		}
 	}
 	return nil
+}
+
+// ApplierSpecs returns the HTTP applier declared for each resource type that
+// has one.
+func (p Policies) ApplierSpecs() map[string]applier.Spec {
+	out := map[string]applier.Spec{}
+	for name, pol := range p {
+		if pol.Applier != nil {
+			out[name] = *pol.Applier
+		}
+	}
+	return out
 }
 
 // PolicyInfo is one row of the table as reported by /v1/status.
@@ -96,16 +128,26 @@ type PolicyInfo struct {
 	Strategy       models.Strategy `json:"strategy"`
 	SchemaVersions []int           `json:"schemaVersions"`
 	Translates     bool            `json:"translatesOlderVersions"`
+	// AppliedBy names the owning service a change of this type is applied
+	// through; empty means the gateway's central store only.
+	AppliedBy string `json:"appliedBy,omitempty"`
 }
 
 // Describe lists the table in resource-type order.
 func (p Policies) Describe() []PolicyInfo {
 	out := make([]PolicyInfo, 0, len(p))
 	for name, pol := range p {
-		out = append(out, PolicyInfo{
+		info := PolicyInfo{
 			ResourceType: name, Strategy: pol.Strategy,
 			SchemaVersions: slices.Clone(pol.Versions), Translates: pol.Translator != nil,
-		})
+		}
+		if pol.Applier != nil {
+			info.AppliedBy = pol.Applier.Service
+			if info.AppliedBy == "" {
+				info.AppliedBy = pol.Applier.BaseURLEnv
+			}
+		}
+		out = append(out, info)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ResourceType < out[j].ResourceType })
 	return out

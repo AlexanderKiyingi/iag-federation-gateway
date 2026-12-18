@@ -14,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/alvor-technologies/iag-platform-go/apierr"
+	"github.com/iag/federation-gateway/internal/applier"
 	"github.com/iag/federation-gateway/internal/auth"
 	"github.com/iag/federation-gateway/internal/config"
 	"github.com/iag/federation-gateway/internal/events"
@@ -661,6 +662,21 @@ func (a *API) ResolveConflict(c *gin.Context) {
 		resolution, req.Payload, auth.ActorName(c), a.Outbox)
 	if errors.Is(err, store.ErrNotFound) {
 		apierr.NotFound(c, "conflict not found")
+		return
+	}
+	// The owning service refused the resolution, or could not take it now.
+	// Either way the conflict stays pending; say which.
+	if rej, ok := applier.AsRejection(err); ok {
+		code := rej.Code
+		if code == "" {
+			code = apierr.CodeValidation
+		}
+		apierr.WriteWith(c, http.StatusUnprocessableEntity, code, rej.Message, gin.H{"conflictState": "pending"})
+		return
+	}
+	if errors.Is(err, store.ErrServiceUnavailable) {
+		apierr.Write(c, http.StatusServiceUnavailable, apierr.CodeServiceUnavailable,
+			"the owning service could not take the resolution now; the conflict is still pending, try again")
 		return
 	}
 	if err != nil {

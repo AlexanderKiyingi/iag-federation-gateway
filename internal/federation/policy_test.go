@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/iag/federation-gateway/internal/applier"
 	"github.com/iag/federation-gateway/internal/models"
 )
 
@@ -44,6 +45,10 @@ func TestPoliciesValidateCatchesMistakes(t *testing.T) {
 		"no versions": {"note": {Strategy: models.StrategyManual}},
 		"version 0":   {"note": {Strategy: models.StrategyManual, Versions: []int{0}}},
 		"upper case":  {"Note": {Strategy: models.StrategyManual, Versions: []int{1}}},
+		"applier without path": {"grn": {Strategy: models.StrategyManual, Versions: []int{1},
+			Applier: &applier.Spec{BaseURLEnv: "WAREHOUSE_API_URL", Audience: "iag.warehouse"}}},
+		"applier without env": {"grn": {Strategy: models.StrategyManual, Versions: []int{1},
+			Applier: &applier.Spec{Audience: "iag.warehouse", Path: "/v1/grns"}}},
 	}
 	for name, p := range cases {
 		if err := p.Validate(); err == nil {
@@ -206,5 +211,30 @@ func TestCheckSeq(t *testing.T) {
 		if got := CheckSeq(tc.seq, tc.last); got != tc.want {
 			t.Errorf("CheckSeq(%d, %d) = %v, want %v", tc.seq, tc.last, got, tc.want)
 		}
+	}
+}
+
+func TestApplierSpecsAndDescribe(t *testing.T) {
+	p := Policies{
+		"grn": {Strategy: models.StrategyManual, Versions: []int{1}, Applier: &applier.Spec{
+			Service: "warehouse", BaseURLEnv: "WAREHOUSE_API_URL", Audience: "iag.warehouse", Path: "/v1/grns"}},
+		"note": {Strategy: models.StrategyLastWriteWins, Versions: []int{1}},
+	}
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	specs := p.ApplierSpecs()
+	if len(specs) != 1 || specs["grn"].Service != "warehouse" {
+		t.Fatalf("specs = %+v", specs)
+	}
+	for _, info := range p.Describe() {
+		want := map[string]string{"grn": "warehouse", "note": ""}[info.ResourceType]
+		if info.AppliedBy != want {
+			t.Errorf("%s appliedBy = %q, want %q", info.ResourceType, info.AppliedBy, want)
+		}
+	}
+	// The shipped table declares no appliers yet: nothing needs a service URL to boot.
+	if n := len(DefaultPolicies.ApplierSpecs()); n != 0 {
+		t.Errorf("DefaultPolicies declares %d appliers; update the README's env list with each one", n)
 	}
 }
