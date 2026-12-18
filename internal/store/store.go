@@ -35,6 +35,15 @@ var ErrNotFound = errors.New("not found")
 // ErrNodeNotAllowed is returned when a suspended/unknown node attempts a push.
 var ErrNodeNotAllowed = errors.New("node not permitted to sync")
 
+// ErrNodeOwnedByOther is returned when a node is bound to a different principal
+// than the caller's.
+var ErrNodeOwnedByOther = errors.New("node is registered to a different principal")
+
+// ErrNodeUnbound is returned when a node has no owning principal yet (a row from
+// before node binding, or one an operator released). It must be registered
+// again before it can sync.
+var ErrNodeUnbound = errors.New("node is not bound to a principal; register it first")
+
 // Store is the Postgres-backed federation store.
 type Store struct {
 	pool *pgxpool.Pool
@@ -50,20 +59,68 @@ func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
 // RegisterNode upserts a node and stamps it as seen. Registration is
 // idempotent: a node calls this on every boot and heartbeat.
 //
+// n.OwnerPrincipal is the authenticated caller and is required. The first
+// registration binds the node to it; a node that is already bound to a
+// different principal is left untouched and ErrNodeOwnedByOther is returned,
+// so one service account cannot take over (or heartbeat on behalf of) another's
+// node. An unbound node (owner_principal = '') is bound by whoever registers it
+// next. The ownership test lives in the upsert's WHERE clause, so two callers
+// racing to register the same node cannot both win.
+//
 // Status is deliberately not reset on re-registration — a suspended node must
 // not be able to un-suspend itself simply by restarting.
 func (s *Store) RegisterNode(ctx context.Context, n models.Node) (models.Node, error) {
+	if n.OwnerPrincipal == "" {
+		return models.Node{}, errors.New("register node: owner principal is required")
+	}
 	row := s.pool.QueryRow(ctx, `
-		INSERT INTO federation_nodes (node_id, name, kind, last_seen_at)
-		VALUES ($1, $2, $3, NOW())
+		INSERT INTO federation_nodes (node_id, name, kind, owner_principal, last_seen_at)
+		VALUES ($1, $2, $3, $4, NOW())
 		ON CONFLICT (node_id) DO UPDATE
-		SET name         = COALESCE(NULLIF(EXCLUDED.name, ''), federation_nodes.name),
-		    kind         = COALESCE(NULLIF(EXCLUDED.kind, 'unknown'), federation_nodes.kind),
-		    last_seen_at = NOW(),
-		    updated_at   = NOW()
-		RETURNING id, node_id, name, kind, status, last_seen_at, last_cursor, registered_at, updated_at`,
-		n.NodeID, n.Name, defaultKind(n.Kind))
-	return scanNode(row)
+		SET name            = COALESCE(NULLIF(EXCLUDED.name, ''), federation_nodes.name),
+		    kind            = COALESCE(NULLIF(EXCLUDED.kind, 'unknown'), federation_nodes.kind),
+		    owner_principal = EXCLUDED.owner_principal,
+		    last_seen_at    = NOW(),
+		    updated_at      = NOW()
+		WHERE federation_nodes.owner_principal IN ('', EXCLUDED.owner_principal)
+		RETURNING `+nodeColumns,
+		n.NodeID, n.Name, defaultKind(n.Kind), n.OwnerPrincipal)
+	node, err := scanNode(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// The row exists (otherwise the INSERT would have returned it) but the
+		// WHERE clause refused the update: someone else owns this node.
+		return models.Node{}, ErrNodeOwnedByOther
+	}
+	return node, err
+}
+
+// CheckOwner reports whether principal may sync as node n: nil when n is bound
+// to principal, ErrNodeUnbound when n has no owner yet, ErrNodeOwnedByOther
+// otherwise. An empty principal never matches.
+func CheckOwner(n models.Node, principal string) error {
+	switch {
+	case n.OwnerPrincipal == "":
+		return ErrNodeUnbound
+	case principal == "" || n.OwnerPrincipal != principal:
+		return ErrNodeOwnedByOther
+	}
+	return nil
+}
+
+// ReleaseNode clears a node's owner so the next registration can bind it. It
+// is the operator's way out when a node's credentials change (a new client id
+// would otherwise be locked out of its own node). Status, cursor and history
+// are kept.
+func (s *Store) ReleaseNode(ctx context.Context, nodeID string) (models.Node, error) {
+	row := s.pool.QueryRow(ctx, `
+		UPDATE federation_nodes SET owner_principal = '', updated_at = NOW()
+		WHERE node_id = $1
+		RETURNING `+nodeColumns, nodeID)
+	n, err := scanNode(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return models.Node{}, ErrNotFound
+	}
+	return n, err
 }
 
 func defaultKind(k string) string {
@@ -75,7 +132,7 @@ func defaultKind(k string) string {
 
 func (s *Store) GetNode(ctx context.Context, nodeID string) (models.Node, error) {
 	row := s.pool.QueryRow(ctx, `
-		SELECT id, node_id, name, kind, status, last_seen_at, last_cursor, registered_at, updated_at
+		SELECT `+nodeColumns+`
 		FROM federation_nodes WHERE node_id = $1`, nodeID)
 	n, err := scanNode(row)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -86,7 +143,7 @@ func (s *Store) GetNode(ctx context.Context, nodeID string) (models.Node, error)
 
 func (s *Store) ListNodes(ctx context.Context) ([]models.Node, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, node_id, name, kind, status, last_seen_at, last_cursor, registered_at, updated_at
+		SELECT `+nodeColumns+`
 		FROM federation_nodes ORDER BY node_id`)
 	if err != nil {
 		return nil, err
@@ -108,7 +165,7 @@ func (s *Store) SetNodeStatus(ctx context.Context, nodeID string, status models.
 	row := s.pool.QueryRow(ctx, `
 		UPDATE federation_nodes SET status = $2, updated_at = NOW()
 		WHERE node_id = $1
-		RETURNING id, node_id, name, kind, status, last_seen_at, last_cursor, registered_at, updated_at`,
+		RETURNING `+nodeColumns,
 		nodeID, string(status))
 	n, err := scanNode(row)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -131,10 +188,13 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
+// nodeColumns is the column list scanNode expects, in order.
+const nodeColumns = `id, node_id, name, kind, status, owner_principal, last_seen_at, last_cursor, registered_at, updated_at`
+
 func scanNode(r rowScanner) (models.Node, error) {
 	var n models.Node
 	var status string
-	err := r.Scan(&n.ID, &n.NodeID, &n.Name, &n.Kind, &status,
+	err := r.Scan(&n.ID, &n.NodeID, &n.Name, &n.Kind, &status, &n.OwnerPrincipal,
 		&n.LastSeenAt, &n.LastCursor, &n.RegisteredAt, &n.UpdatedAt)
 	n.Status = models.NodeStatus(status)
 	return n, err

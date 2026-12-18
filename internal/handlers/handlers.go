@@ -27,6 +27,59 @@ type API struct {
 	Store  *store.Store
 	Events *events.Bus
 	Outbox *outbox.Store
+
+	// getNode looks a node up for the ownership check. Nil means Store.GetNode;
+	// tests swap it out so the binding rules can be exercised without Postgres.
+	getNode func(ctx context.Context, nodeID string) (models.Node, error)
+}
+
+// callerPrincipal returns the verified caller's identity, or writes a 403 and
+// returns "" when the token carries no subject or client id to bind a node to.
+func callerPrincipal(c *gin.Context) string {
+	p := auth.PrincipalID(c)
+	if p == "" {
+		apierr.Forbidden(c, "token carries no subject or client id; cannot act as a node")
+	}
+	return p
+}
+
+// authorizeNode is the gate in front of every sync call. nodeId arrives in the
+// request but is only a claim: it is honoured only when the node is registered
+// and bound to the caller's principal. It writes the error response itself and
+// reports whether the caller may proceed.
+//
+// There is deliberately no permission that bypasses this — not
+// federation.manage, not staff or superuser. Acting *as* a node is an identity
+// question, not a privilege level: an operator who needs to move a node to new
+// credentials releases the binding (DELETE /v1/nodes/:nodeId/owner) and lets
+// the node re-register.
+func (a *API) authorizeNode(c *gin.Context, nodeID string) bool {
+	principal := callerPrincipal(c)
+	if principal == "" {
+		return false
+	}
+	get := a.getNode
+	if get == nil {
+		get = a.Store.GetNode
+	}
+	node, err := get(c.Request.Context(), nodeID)
+	if errors.Is(err, store.ErrNotFound) {
+		apierr.NotFound(c, "node is not registered; call POST /v1/nodes/register first")
+		return false
+	}
+	if err != nil {
+		apierr.Internal(c, "node lookup failed")
+		return false
+	}
+	switch err := store.CheckOwner(node, principal); {
+	case errors.Is(err, store.ErrNodeUnbound):
+		apierr.Forbidden(c, "node is not bound to a principal; call POST /v1/nodes/register first")
+		return false
+	case err != nil:
+		apierr.Forbidden(c, "node is registered to a different principal")
+		return false
+	}
+	return true
 }
 
 func (a *API) Health(c *gin.Context) {
@@ -65,7 +118,9 @@ type registerNodeRequest struct {
 	Kind   string `json:"kind"`
 }
 
-// RegisterNode registers or heartbeats an edge node.
+// RegisterNode registers or heartbeats an edge node. The first registration
+// binds the node to the caller's principal; from then on only that principal
+// may register, push, pull or ack as it.
 func (a *API) RegisterNode(c *gin.Context) {
 	var req registerNodeRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -77,9 +132,18 @@ func (a *API) RegisterNode(c *gin.Context) {
 		apierr.BadRequest(c, "nodeId is required")
 		return
 	}
+	principal := callerPrincipal(c)
+	if principal == "" {
+		return
+	}
 	node, err := a.Store.RegisterNode(c.Request.Context(), models.Node{
 		NodeID: req.NodeID, Name: strings.TrimSpace(req.Name), Kind: strings.TrimSpace(req.Kind),
+		OwnerPrincipal: principal,
 	})
+	if errors.Is(err, store.ErrNodeOwnedByOther) {
+		apierr.Forbidden(c, "node is registered to a different principal")
+		return
+	}
 	if err != nil {
 		apierr.Internal(c, "register node failed")
 		return
@@ -142,6 +206,21 @@ func (a *API) SetNodeStatus(c *gin.Context) {
 	c.JSON(http.StatusOK, node)
 }
 
+// ReleaseNode clears a node's owner binding so the next registration can bind
+// it to new credentials. Operator action (federation.manage).
+func (a *API) ReleaseNode(c *gin.Context) {
+	node, err := a.Store.ReleaseNode(c.Request.Context(), c.Param("nodeId"))
+	if errors.Is(err, store.ErrNotFound) {
+		apierr.NotFound(c, "node not found")
+		return
+	}
+	if err != nil {
+		apierr.Internal(c, "release node failed")
+		return
+	}
+	c.JSON(http.StatusOK, node)
+}
+
 // ------------------------------------------------------------------ sync
 
 type pushRequest struct {
@@ -168,6 +247,9 @@ func (a *API) Push(c *gin.Context) {
 	if len(req.Changes) > a.Cfg.MaxPushBatch {
 		apierr.WriteWith(c, http.StatusRequestEntityTooLarge, apierr.CodeBadRequest,
 			"too many changes in one push", gin.H{"max": a.Cfg.MaxPushBatch, "got": len(req.Changes)})
+		return
+	}
+	if !a.authorizeNode(c, req.NodeID) {
 		return
 	}
 
@@ -201,7 +283,7 @@ func summarise(results []models.PushResult) map[string]int {
 	return out
 }
 
-// Pull returns log entries after a cursor.
+// Pull returns log entries after a cursor, for the caller's own node.
 func (a *API) Pull(c *gin.Context) {
 	after, err := strconv.ParseInt(c.DefaultQuery("cursor", "0"), 10, 64)
 	if err != nil || after < 0 {
@@ -219,7 +301,17 @@ func (a *API) Pull(c *gin.Context) {
 			limit = n
 		}
 	}
+	// nodeId is required: pulling is something a registered node does, and the
+	// caller must own the node it names (the store also uses it to leave the
+	// node's own writes out of the page).
 	nodeID := strings.TrimSpace(c.Query("nodeId"))
+	if nodeID == "" {
+		apierr.BadRequest(c, "nodeId is required")
+		return
+	}
+	if !a.authorizeNode(c, nodeID) {
+		return
+	}
 
 	entries, err := a.Store.Pull(c.Request.Context(), after, limit, nodeID)
 	if err != nil {
@@ -251,12 +343,16 @@ func (a *API) Ack(c *gin.Context) {
 		apierr.BadRequest(c, "invalid JSON body")
 		return
 	}
-	if strings.TrimSpace(req.NodeID) == "" {
+	req.NodeID = strings.TrimSpace(req.NodeID)
+	if req.NodeID == "" {
 		apierr.BadRequest(c, "nodeId is required")
 		return
 	}
 	if req.Cursor < 0 {
 		apierr.BadRequest(c, "cursor must be non-negative")
+		return
+	}
+	if !a.authorizeNode(c, req.NodeID) {
 		return
 	}
 	if err := a.Store.AckCursor(c.Request.Context(), req.NodeID, req.Cursor); err != nil {
