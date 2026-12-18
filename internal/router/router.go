@@ -55,12 +55,16 @@ func New(opts Options) *gin.Engine {
 	v1.GET("/status", auth.RequirePerm(models.PermView), api.Status)
 
 	// Nodes. Registration needs only the sync permission because an edge node's
-	// own service account performs it on boot; changing another node's status
-	// is an operator action and needs manage.
+	// own service account performs it on boot; the first registration binds the
+	// node to that account. Changing another node's status or binding is an
+	// operator action and needs manage.
 	v1.POST("/nodes/register", auth.RequirePerm(models.PermSync), api.RegisterNode)
 	v1.GET("/nodes", auth.RequirePerm(models.PermView), api.ListNodes)
 	v1.GET("/nodes/:nodeId", auth.RequirePerm(models.PermView), api.GetNode)
 	v1.PATCH("/nodes/:nodeId/status", auth.RequirePerm(models.PermManage), api.SetNodeStatus)
+	// Clearing a node's owner binding lets it re-register under new
+	// credentials. Sync, pull and ack only work for the node's own principal.
+	v1.DELETE("/nodes/:nodeId/owner", auth.RequirePerm(models.PermManage), api.ReleaseNode)
 
 	// Replication.
 	v1.POST("/sync/push", auth.RequirePerm(models.PermSync), api.Push)

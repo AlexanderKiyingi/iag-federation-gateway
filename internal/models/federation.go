@@ -32,15 +32,20 @@ const (
 
 // Node is a federated edge deployment that syncs through this gateway.
 type Node struct {
-	ID           string     `json:"id"`
-	NodeID       string     `json:"nodeId"` // stable logical id chosen by the node (e.g. depot-kla-01)
-	Name         string     `json:"name"`
-	Kind         string     `json:"kind"` // depot-node | pos-terminal | field-app | ...
-	Status       NodeStatus `json:"status"`
-	LastSeenAt   *time.Time `json:"lastSeenAt,omitempty"`
-	LastCursor   int64      `json:"lastCursor"` // highest change cursor this node has acknowledged
-	RegisteredAt time.Time  `json:"registeredAt"`
-	UpdatedAt    time.Time  `json:"updatedAt"`
+	ID     string `json:"id"`
+	NodeID string `json:"nodeId"` // stable logical id chosen by the node (e.g. depot-kla-01)
+	Name   string `json:"name"`
+	Kind   string `json:"kind"` // depot-node | pos-terminal | field-app | ...
+	// OwnerPrincipal is the authenticated caller that registered the node
+	// ("client:<client_id>" or "sub:<subject>"). Only that principal may push,
+	// pull or ack as this node. Empty means unbound (a row from before binding
+	// existed, or one an operator released); the next registration binds it.
+	OwnerPrincipal string     `json:"ownerPrincipal"`
+	Status         NodeStatus `json:"status"`
+	LastSeenAt     *time.Time `json:"lastSeenAt,omitempty"`
+	LastCursor     int64      `json:"lastCursor"` // highest change cursor this node has acknowledged
+	RegisteredAt   time.Time  `json:"registeredAt"`
+	UpdatedAt      time.Time  `json:"updatedAt"`
 }
 
 // CanPush reports whether the node is permitted to submit changes.

@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -80,9 +81,12 @@ func upsert(changeID, resourceID string, base int64, stamp time.Time, body strin
 	}
 }
 
+// registerNode registers id as its own service account, "client:<id>".
 func registerNode(t *testing.T, s *store.Store, id string) {
 	t.Helper()
-	if _, err := s.RegisterNode(context.Background(), models.Node{NodeID: id, Kind: "depot-node"}); err != nil {
+	if _, err := s.RegisterNode(context.Background(), models.Node{
+		NodeID: id, Kind: "depot-node", OwnerPrincipal: "client:" + id,
+	}); err != nil {
 		t.Fatalf("register %s: %v", id, err)
 	}
 }
@@ -364,5 +368,127 @@ func TestInvalidChangeIsRejectedNotFatal(t *testing.T) {
 	}
 	if out[0].Outcome != models.OutcomeRejected {
 		t.Fatalf("outcome = %q, want rejected", out[0].Outcome)
+	}
+}
+
+// ---------------------------------------------------------------- node binding
+
+func TestFirstRegistrationBindsNodeToCaller(t *testing.T) {
+	ctx := context.Background()
+	s := store.New(testPool(t))
+	n, err := s.RegisterNode(ctx, models.Node{NodeID: "node-a", OwnerPrincipal: "client:edge-a"})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if n.OwnerPrincipal != "client:edge-a" {
+		t.Fatalf("owner = %q, want client:edge-a", n.OwnerPrincipal)
+	}
+	got, _ := s.GetNode(ctx, "node-a")
+	if err := store.CheckOwner(got, "client:edge-a"); err != nil {
+		t.Fatalf("owner check on stored row: %v", err)
+	}
+	// Heartbeats by the owner keep working.
+	if _, err := s.RegisterNode(ctx, models.Node{NodeID: "node-a", OwnerPrincipal: "client:edge-a"}); err != nil {
+		t.Fatalf("owner re-register: %v", err)
+	}
+}
+
+func TestRegisterRefusesNodeOwnedByAnotherPrincipal(t *testing.T) {
+	ctx := context.Background()
+	s := store.New(testPool(t))
+	if _, err := s.RegisterNode(ctx, models.Node{NodeID: "node-a", Name: "Kampala depot", OwnerPrincipal: "client:edge-a"}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	before, _ := s.GetNode(ctx, "node-a")
+
+	_, err := s.RegisterNode(ctx, models.Node{NodeID: "node-a", Name: "hijacked", Kind: "evil", OwnerPrincipal: "client:edge-b"})
+	if !errors.Is(err, store.ErrNodeOwnedByOther) {
+		t.Fatalf("register by other principal: err = %v, want ErrNodeOwnedByOther", err)
+	}
+	after, _ := s.GetNode(ctx, "node-a")
+	if after.OwnerPrincipal != "client:edge-a" || after.Name != "Kampala depot" || after.Kind != before.Kind ||
+		!after.UpdatedAt.Equal(before.UpdatedAt) {
+		t.Fatalf("refused registration still changed the row: before %+v after %+v", before, after)
+	}
+}
+
+func TestRegisterRequiresOwner(t *testing.T) {
+	s := store.New(testPool(t))
+	if _, err := s.RegisterNode(context.Background(), models.Node{NodeID: "node-a"}); err == nil {
+		t.Fatal("registered a node with no owner principal")
+	}
+}
+
+// A row from before migration 0002 has an empty owner_principal. It is refused for
+// sync until registered again, and the next registration binds it.
+func TestLegacyUnboundNodeIsBoundOnNextRegister(t *testing.T) {
+	ctx := context.Background()
+	pool := testPool(t)
+	s := store.New(pool)
+	if _, err := pool.Exec(ctx, `INSERT INTO federation_nodes (node_id, name, kind, last_cursor) VALUES ('legacy', 'Old depot', 'depot-node', 7)`); err != nil {
+		t.Fatalf("seed legacy row: %v", err)
+	}
+	n, err := s.GetNode(ctx, "legacy")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if n.OwnerPrincipal != "" {
+		t.Fatalf("legacy row owner = %q, want the column default ''", n.OwnerPrincipal)
+	}
+	if err := store.CheckOwner(n, "client:edge-a"); !errors.Is(err, store.ErrNodeUnbound) {
+		t.Fatalf("unbound check = %v, want ErrNodeUnbound", err)
+	}
+
+	bound, err := s.RegisterNode(ctx, models.Node{NodeID: "legacy", OwnerPrincipal: "client:edge-a"})
+	if err != nil {
+		t.Fatalf("bind legacy: %v", err)
+	}
+	if bound.OwnerPrincipal != "client:edge-a" || bound.LastCursor != 7 || bound.Name != "Old depot" {
+		t.Fatalf("binding lost state: %+v", bound)
+	}
+	if _, err := s.RegisterNode(ctx, models.Node{NodeID: "legacy", OwnerPrincipal: "client:edge-b"}); !errors.Is(err, store.ErrNodeOwnedByOther) {
+		t.Fatalf("second claimant: err = %v, want ErrNodeOwnedByOther", err)
+	}
+}
+
+func TestReleaseLetsNewCredentialsRebind(t *testing.T) {
+	ctx := context.Background()
+	s := store.New(testPool(t))
+	registerNode(t, s, "node-a")
+	if err := s.AckCursor(ctx, "node-a", 5); err != nil {
+		t.Fatalf("ack: %v", err)
+	}
+	if _, err := s.SetNodeStatus(ctx, "node-a", models.NodeSuspended); err != nil {
+		t.Fatalf("suspend: %v", err)
+	}
+
+	released, err := s.ReleaseNode(ctx, "node-a")
+	if err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if released.OwnerPrincipal != "" || released.LastCursor != 5 || released.Status != models.NodeSuspended {
+		t.Fatalf("release changed more than the owner: %+v", released)
+	}
+	rebound, err := s.RegisterNode(ctx, models.Node{NodeID: "node-a", OwnerPrincipal: "client:rotated"})
+	if err != nil {
+		t.Fatalf("rebind: %v", err)
+	}
+	if rebound.OwnerPrincipal != "client:rotated" || rebound.Status != models.NodeSuspended {
+		t.Fatalf("rebind = %+v, want new owner and status kept", rebound)
+	}
+	if _, err := s.ReleaseNode(ctx, "nope"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("release unknown node: %v, want ErrNotFound", err)
+	}
+}
+
+func TestListNodesReturnsOwner(t *testing.T) {
+	s := store.New(testPool(t))
+	registerNode(t, s, "node-a")
+	nodes, err := s.ListNodes(context.Background())
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(nodes) != 1 || nodes[0].OwnerPrincipal != "client:node-a" {
+		t.Fatalf("nodes = %+v", nodes)
 	}
 }

@@ -84,3 +84,7 @@ func RequireStaff() gin.HandlerFunc {
 
 // ActorName re-exports the middleware helper for handler convenience.
 func ActorName(c *gin.Context) string { return middleware.ActorName(c) }
+
+// PrincipalID re-exports the middleware helper: the stable identity edge nodes
+// are bound to.
+func PrincipalID(c *gin.Context) string { return middleware.PrincipalID(c) }

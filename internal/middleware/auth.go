@@ -54,7 +54,7 @@ func (m *PlatformAuth) AttachPrincipal() gin.HandlerFunc {
 			apierr.Unauthorized(c, "invalid or expired token")
 			return
 		}
-		c.Set(claimsKey, claims)
+		SetClaims(c, claims)
 		c.Next()
 	}
 }
@@ -87,4 +87,37 @@ func ActorName(c *gin.Context) string {
 	default:
 		return "unknown"
 	}
+}
+
+// PrincipalID returns a stable identifier for the verified caller, used to bind
+// edge nodes to the account that registered them. Unlike ActorName it never
+// falls back to display fields (name, email), which are not identities.
+//
+// A service-account token is identified by its client id ("client:<id>"); any
+// other token by its subject ("sub:<subject>"). The prefixes keep the two
+// namespaces apart so a user whose subject happens to equal a client id cannot
+// claim that client's nodes. It returns "" when the token carries neither —
+// callers must treat that as "no identity" and refuse.
+func PrincipalID(c *gin.Context) string {
+	claims, ok := Claims(c)
+	if !ok || claims == nil {
+		return ""
+	}
+	if claims.IsService() && claims.ClientID != "" {
+		return "client:" + claims.ClientID
+	}
+	if claims.Subject != "" {
+		return "sub:" + claims.Subject
+	}
+	if claims.ClientID != "" {
+		return "client:" + claims.ClientID
+	}
+	return ""
+}
+
+// SetClaims stores verified claims on the context. AttachPrincipal is the only
+// production caller; it is exported so handler tests can supply a principal
+// without minting a signed token.
+func SetClaims(c *gin.Context, claims *platformauth.Claims) {
+	c.Set(claimsKey, claims)
 }

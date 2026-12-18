@@ -81,8 +81,9 @@ All `/v1` routes require a Bearer token with `aud=iag.federation-gateway`.
 | `POST` | `/v1/nodes/register` | `federation.sync` |
 | `GET` | `/v1/nodes`, `/v1/nodes/:nodeId` | `federation.view` |
 | `PATCH` | `/v1/nodes/:nodeId/status` | `federation.manage` |
+| `DELETE` | `/v1/nodes/:nodeId/owner` | `federation.manage` |
 | `POST` | `/v1/sync/push` | `federation.sync` |
-| `GET` | `/v1/sync/pull?cursor=&limit=&nodeId=` | `federation.sync` |
+| `GET` | `/v1/sync/pull?nodeId=&cursor=&limit=` | `federation.sync` |
 | `POST` | `/v1/sync/ack` | `federation.sync` |
 | `GET` | `/v1/resources/:type/:id` | `federation.view` |
 | `GET` | `/v1/conflicts?state=pending` | `federation.view` |
@@ -93,6 +94,32 @@ node's service account must push and pull continuously but must never be able
 to suspend a sibling node or rewrite the conflict policy.
 
 `/`, `/health`, `/healthz` and `/ready` are public probe paths.
+
+### Node binding
+
+A node is bound to the principal that first registers it: the token's client
+id for a service account (`client:<client_id>`), otherwise its subject
+(`sub:<subject>`). The binding is stored as `ownerPrincipal` on the node.
+
+- `POST /v1/nodes/register` binds an unregistered or unbound node to the
+  caller, and is a heartbeat for the owner. A node bound to someone else is
+  refused with `403` and left unchanged.
+- `POST /v1/sync/push`, `GET /v1/sync/pull` and `POST /v1/sync/ack` treat
+  `nodeId` as a claim: it must name a registered node bound to the caller, or
+  the call is refused (`404` unknown node, `403` unbound or someone else's).
+  `nodeId` is required on pull.
+- No permission bypasses this — not `federation.manage`, not staff or
+  superuser. Acting as a node is a question of identity, not privilege.
+- When a node's credentials change, an operator clears the binding with
+  `DELETE /v1/nodes/:nodeId/owner` (`federation.manage`); the node's next
+  registration binds it to the new credentials. Status, cursor and history are
+  kept.
+- Nodes registered before binding existed (migration `0002_node_owner`) are
+  unbound: they cannot sync until they register again, and the first caller to
+  register one binds it. Check `GET /v1/nodes` for `ownerPrincipal: ""` rows
+  after migrating if that window matters.
+- A verified token with neither a subject nor a client id cannot register or
+  sync (`403`).
 
 ### Push
 
@@ -142,6 +169,7 @@ TEST_DATABASE_URL=postgres://... go test ./internal/store/...   # real schema + 
 The store tests skip without `TEST_DATABASE_URL`, so CI without Postgres stays
 green. They cover migration idempotency, the push/pull round-trip, `changeId`
 replay, conflict park-then-resolve, transactional outbox writes, suspended-node
-blocking, cursor monotonicity and deletes.
+blocking, cursor monotonicity, deletes and node binding (first registration
+binds, other principals refused, legacy rows bound on re-register, release).
 
 Registry: [`subrepos.json`](../../subrepos.json)
