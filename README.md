@@ -83,7 +83,17 @@ and ignores it.
 ### Schema versions
 
 Each change may carry `schemaVersion` (omitted means `1`). A version the type
-does not accept gets the outcome `upgrade_required`, unless the type has a
+does not accept is **held, never final**, because a site's data would be lost:
+
+- newer than the gateway accepts: `server_behind` (the gateway needs upgrading);
+- older, with no translator for it: `upgrade_required` (the node needs upgrading).
+
+Like a seq gap, nothing is recorded and the seq is not used up, so this change
+and every later one from the node wait. The node keeps them queued and resends
+them; the same `changeId` is processed normally once the version is accepted
+(by a node upgrade, a gateway upgrade, or a new translator).
+
+An older version is let through if the type has a
 `Translator` that up-converts it (`NoopTranslator` relabels an old version
 whose shape still fits; `TranslatorFunc` converts it). When a type's payload
 changes shape, add the new version to `Versions` and either add a translator
@@ -111,6 +121,7 @@ All `/v1` routes require a Bearer token with `aud=iag.federation-gateway`.
 | `DELETE` | `/v1/nodes/:nodeId/owner` | `federation.manage` |
 | `GET` | `/v1/nodes/:nodeId/scope` | `federation.view` |
 | `PUT` | `/v1/nodes/:nodeId/scope` | `federation.manage` |
+| `PUT` | `/v1/nodes/:nodeId/seq` | `federation.manage` |
 | `POST` | `/v1/sync/push` | `federation.sync` |
 | `GET` | `/v1/sync/pull?nodeId=&cursor=&limit=` | `federation.sync` |
 | `POST` | `/v1/sync/ack` | `federation.sync` |
@@ -202,16 +213,31 @@ node) and settles a node's changes strictly in seq order, whatever order the
 batch lists them in (results come back in the batch's order).
 
 - `seq = lastPushSeq + 1`: settled. Every final outcome (`applied`,
-  `conflict_*`, `rejected` by policy, `upgrade_required`) moves `lastPushSeq`
-  on and is recorded under the `changeId`.
+  `conflict_*`, `rejected` by policy) moves `lastPushSeq` on and is recorded
+  under the `changeId`. A version mismatch (`upgrade_required`,
+  `server_behind`) is not final: it is held, as below.
 - `seq > lastPushSeq + 1`: `held_out_of_order`, with `expectedSeq`. Nothing is
   recorded; every later change waits too. Send the missing change, then resend.
+  Held changes are **not stored** on the gateway: the node keeps them queued
+  and resends them.
 - A `changeId` already settled: `duplicate`, the stored result, whatever its
   `seq`.
 - `seq <= lastPushSeq` under a new `changeId`, or no `seq`: `rejected`, not
   recorded.
 
-A node's first change is seq 1.
+A node's first change is seq 1. For a rebuilt node whose counter restarted,
+or a node joining with its own counter already running, an operator sets the
+last settled seq (`federation.manage`); the next change must carry it plus one:
+
+```http
+PUT /v1/nodes/depot-kam-01/seq
+{"lastPushSeq": 0}
+```
+
+The operator is recorded on the node (`seqSetBy`, `seqSetAt`) and in a
+`federation.node.seq_set` outbox event with the previous and new values.
+Lowering it is safe for resends: replay is keyed on `changeId`, so an already
+settled change is still answered `duplicate`.
 
 ## Configuration
 
@@ -238,8 +264,9 @@ green. They cover migration idempotency, the push/pull round-trip, `changeId`
 replay, conflict park-then-resolve, transactional outbox writes, suspended-node
 blocking, cursor monotonicity, deletes, node binding (first registration
 binds, other principals refused, legacy rows bound on re-register, release),
-scope-filtered pull, node scope admin, seq gaps held until filled, and the
-per-type policies.
+scope-filtered pull, node scope admin, seq gaps held until filled, version
+mismatches held (both directions) and resent after the version table changes,
+the operator seq endpoint, and the per-type policies.
 
 ## Migrations
 
@@ -248,7 +275,7 @@ per-type policies.
 deployed (`go run ./cmd/migrate`, or the SQL file by hand).
 
 - `0003_scope_seq_schema_version` adds `federation_node_scope`,
-  `federation_nodes.last_push_seq`, and `scope` + `schema_version` on
+  `federation_nodes.last_push_seq` (+ `seq_set_by`, `seq_set_at`), and `scope` + `schema_version` on
   `federation_log` and `federation_conflicts`. Log entries from before it have
   an empty scope and are no longer handed out by pull.
 

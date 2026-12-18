@@ -57,6 +57,7 @@ func TestV1RequiresAuth(t *testing.T) {
 		{http.MethodDelete, "/v1/nodes/node-a/owner"},
 		{http.MethodGet, "/v1/nodes/node-a/scope"},
 		{http.MethodPut, "/v1/nodes/node-a/scope"},
+		{http.MethodPut, "/v1/nodes/node-a/seq"},
 		{http.MethodPost, "/v1/sync/push"},
 		{http.MethodGet, "/v1/sync/pull"},
 		{http.MethodPost, "/v1/sync/ack"},

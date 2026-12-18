@@ -151,8 +151,9 @@ func (n NoopTranslator) Upgrade(from int, payload json.RawMessage) (json.RawMess
 
 // AdmitResult is the policy's verdict on a change before any merge happens.
 type AdmitResult struct {
-	// Outcome is empty when the change was admitted; otherwise it is the
-	// terminal outcome to report (rejected or upgrade_required).
+	// Outcome is empty when the change was admitted. Otherwise it is either
+	// final (rejected) or a version hold (upgrade_required, server_behind):
+	// see Held.
 	Outcome models.ChangeOutcome
 	Reason  string
 	// Policy is the matched policy (zero when the type is unknown).
@@ -164,6 +165,14 @@ type AdmitResult struct {
 
 // Admitted reports whether the change may go on to conflict detection.
 func (a AdmitResult) Admitted() bool { return a.Outcome == "" }
+
+// Held reports a version mismatch. It is never final, because a site's data
+// would be lost: the caller records nothing and does not use up the seq, so
+// the change (and every later one from the node) waits and the same changeId
+// is processed normally when resent.
+func (a AdmitResult) Held() bool {
+	return a.Outcome == models.OutcomeUpgradeRequired || a.Outcome == models.OutcomeServerBehind
+}
 
 // Admit checks a change against the table: is its resource type known, does
 // it carry scope tags, and is its schema version accepted (or convertible)?
@@ -195,10 +204,19 @@ func (p Policies) Admit(ch models.Change) AdmitResult {
 		return AdmitResult{Policy: pol, Change: ch}
 	}
 
+	// Newer than anything the server accepts: the server is behind. No
+	// translator can help, since translators only up-convert.
+	if ver > slices.Max(pol.Versions) {
+		return AdmitResult{
+			Outcome: models.OutcomeServerBehind, Change: ch, Policy: pol,
+			Reason: fmt.Sprintf("%s schemaVersion %d is newer than the gateway accepts (%v); held until the gateway is upgraded, keep it queued and resend",
+				ch.ResourceType, ver, pol.Versions),
+		}
+	}
 	upgradeRequired := func(why string) AdmitResult {
 		return AdmitResult{
 			Outcome: models.OutcomeUpgradeRequired, Change: ch, Policy: pol,
-			Reason: fmt.Sprintf("%s schemaVersion %d is not supported (accepted: %v)%s",
+			Reason: fmt.Sprintf("%s schemaVersion %d is no longer accepted (accepted: %v)%s; held, keep it queued and resend after upgrading the node",
 				ch.ResourceType, ver, pol.Versions, why),
 		}
 	}

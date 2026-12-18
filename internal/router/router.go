@@ -69,6 +69,9 @@ func New(opts Options) *gin.Engine {
 	// operator action: a node must not widen its own view.
 	v1.GET("/nodes/:nodeId/scope", auth.RequirePerm(models.PermView), api.GetNodeScope)
 	v1.PUT("/nodes/:nodeId/scope", auth.RequirePerm(models.PermManage), api.SetNodeScope)
+	// Setting a node's expected next seq (rebuilt node, or one joining with its
+	// own counter) is an operator action.
+	v1.PUT("/nodes/:nodeId/seq", auth.RequirePerm(models.PermManage), api.SetNodeSeq)
 
 	// Replication.
 	v1.POST("/sync/push", auth.RequirePerm(models.PermSync), api.Push)

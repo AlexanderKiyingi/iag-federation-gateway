@@ -46,9 +46,13 @@ type Node struct {
 	LastCursor     int64      `json:"lastCursor"` // highest change cursor this node has acknowledged
 	// LastPushSeq is the highest node sequence number the gateway has settled
 	// for this node. The next change the node pushes must carry LastPushSeq+1.
-	LastPushSeq  int64     `json:"lastPushSeq"`
-	RegisteredAt time.Time `json:"registeredAt"`
-	UpdatedAt    time.Time `json:"updatedAt"`
+	LastPushSeq int64 `json:"lastPushSeq"`
+	// SeqSetBy and SeqSetAt record the operator who last set LastPushSeq by
+	// hand (PUT /v1/nodes/:nodeId/seq), and when.
+	SeqSetBy     string     `json:"seqSetBy,omitempty"`
+	SeqSetAt     *time.Time `json:"seqSetAt,omitempty"`
+	RegisteredAt time.Time  `json:"registeredAt"`
+	UpdatedAt    time.Time  `json:"updatedAt"`
 }
 
 // CanPush reports whether the node is permitted to submit changes.
@@ -166,10 +170,16 @@ const (
 	// OutcomeRejected means the change was refused (stale under server-wins,
 	// suspended node, invalid payload, unknown resource type).
 	OutcomeRejected ChangeOutcome = "rejected"
-	// OutcomeUpgradeRequired means the change's schemaVersion is one the
-	// gateway does not accept for its resource type and no translator could
-	// convert it. The node must upgrade and send the edit as a new change.
+	// OutcomeUpgradeRequired means the change's schemaVersion is older than
+	// the gateway accepts for its resource type and no translator converts
+	// it. Like a gap, it is not final: nothing is recorded, the seq is not
+	// used up, and this change and the node's later ones wait. The node keeps
+	// them queued and resends them after it upgrades.
 	OutcomeUpgradeRequired ChangeOutcome = "upgrade_required"
+	// OutcomeServerBehind means the change's schemaVersion is newer than the
+	// gateway accepts: the server needs upgrading. Held exactly like
+	// upgrade_required; the node resends once the server accepts the version.
+	OutcomeServerBehind ChangeOutcome = "server_behind"
 	// OutcomeHeldOutOfOrder means the change's seq is past the next expected
 	// one: an earlier change from the node is missing. Nothing was recorded;
 	// the node must send the missing change and then resend this one.

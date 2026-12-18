@@ -186,6 +186,64 @@ func (s *Store) AckCursor(ctx context.Context, nodeID string, cursor int64) erro
 	return err
 }
 
+// ---------------------------------------------------------------- node seq
+
+// EventNodeSeqSet is announced when an operator sets a node's seq by hand.
+const EventNodeSeqSet = events.TypeNodeSeqSet
+
+// ErrInvalidSeq is returned for a negative lastPushSeq.
+var ErrInvalidSeq = errors.New("lastPushSeq must be 0 or more")
+
+// SetNodeLastPushSeq sets the last settled seq for a node, so its next change
+// must carry lastPushSeq+1. It is for a rebuilt node whose counter restarted,
+// or a node joining with its own counter already running. The operator is
+// recorded on the node (seq_set_by, seq_set_at) and in an outbox event, in the
+// same transaction as the change.
+//
+// Lowering it is allowed: a resent changeId that was already settled is still
+// answered as a duplicate, because replay is keyed on changeId, not seq.
+func (s *Store) SetNodeLastPushSeq(ctx context.Context, nodeID string, lastPushSeq int64, actor string, events eventSink) (models.Node, error) {
+	if lastPushSeq < 0 {
+		return models.Node{}, ErrInvalidSeq
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return models.Node{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var previous int64
+	err = tx.QueryRow(ctx, `SELECT last_push_seq FROM federation_nodes WHERE node_id = $1 FOR UPDATE`, nodeID).Scan(&previous)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return models.Node{}, ErrNotFound
+	}
+	if err != nil {
+		return models.Node{}, err
+	}
+	n, err := scanNode(tx.QueryRow(ctx, `
+		UPDATE federation_nodes
+		SET last_push_seq = $2, seq_set_by = $3, seq_set_at = NOW(), updated_at = NOW()
+		WHERE node_id = $1
+		RETURNING `+nodeColumns, nodeID, lastPushSeq, actor))
+	if err != nil {
+		return models.Node{}, err
+	}
+	if events != nil {
+		if err := events.EnqueueTx(ctx, tx, EventNodeSeqSet, nodeID, map[string]any{
+			"nodeId":              nodeID,
+			"previousLastPushSeq": previous,
+			"lastPushSeq":         lastPushSeq,
+			"setBy":               actor,
+		}); err != nil {
+			return models.Node{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return models.Node{}, err
+	}
+	return n, nil
+}
+
 // ---------------------------------------------------------------- node scope
 
 // ErrInvalidScope is returned when a scope tag has an empty key or value.
@@ -292,13 +350,13 @@ type rowScanner interface {
 }
 
 // nodeColumns is the column list scanNode expects, in order.
-const nodeColumns = `id, node_id, name, kind, status, owner_principal, last_seen_at, last_cursor, last_push_seq, registered_at, updated_at`
+const nodeColumns = `id, node_id, name, kind, status, owner_principal, last_seen_at, last_cursor, last_push_seq, COALESCE(seq_set_by, ''), seq_set_at, registered_at, updated_at`
 
 func scanNode(r rowScanner) (models.Node, error) {
 	var n models.Node
 	var status string
 	err := r.Scan(&n.ID, &n.NodeID, &n.Name, &n.Kind, &status, &n.OwnerPrincipal,
-		&n.LastSeenAt, &n.LastCursor, &n.LastPushSeq, &n.RegisteredAt, &n.UpdatedAt)
+		&n.LastSeenAt, &n.LastCursor, &n.LastPushSeq, &n.SeqSetBy, &n.SeqSetAt, &n.RegisteredAt, &n.UpdatedAt)
 	n.Status = models.NodeStatus(status)
 	return n, err
 }
@@ -446,8 +504,17 @@ func (s *Store) applyOne(
 		}, nil
 	}
 
-	// The change is next in line: whatever happens below settles its seq.
+	// The change is next in line. A version mismatch is a hold, like a gap:
+	// nothing is recorded and the seq is not used up, so this change and the
+	// node's later ones wait and the same changeId is processed normally when
+	// resent. Anything else below settles the seq.
 	admit := policies.Admit(ch)
+	if admit.Held() {
+		return models.PushResult{
+			ChangeID: ch.ChangeID, Outcome: admit.Outcome, Reason: admit.Reason,
+			Seq: ch.Seq, ExpectedSeq: lastSeq + 1,
+		}, nil
+	}
 	if !admit.Admitted() {
 		result := models.PushResult{ChangeID: ch.ChangeID, Outcome: admit.Outcome, Reason: admit.Reason, Seq: ch.Seq}
 		return s.settle(ctx, tx, nodeID, ch.Seq, result)

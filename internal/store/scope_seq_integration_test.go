@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -233,8 +234,9 @@ func TestPushSequenceIsPerNode(t *testing.T) {
 	}
 }
 
-// Changes the policy refuses still settle their seq and are recorded, so the
-// node's stream keeps moving and a resend is answered as a duplicate.
+// Changes the policy refuses for good (unknown type, no scope) still settle
+// their seq and are recorded, so the node's stream keeps moving and a resend
+// is answered as a duplicate.
 func TestPolicyRefusalsSettleTheirSeq(t *testing.T) {
 	ctx := context.Background()
 	s := store.New(testPool(t))
@@ -243,30 +245,183 @@ func TestPolicyRefusalsSettleTheirSeq(t *testing.T) {
 
 	unknown := scopedUpsert("u1", "r1", 1, kam)
 	unknown.ResourceType = "spaceship"
-	newer := scopedUpsert("v1", "r2", 2, kam)
-	newer.ResourceType = "note"
-	newer.SchemaVersion = 2
-	unscoped := scopedUpsert("s1", "r3", 3, nil)
+	unscoped := scopedUpsert("s1", "r3", 2, nil)
 	unscoped.ResourceType = "note"
-	good := scopedUpsert("g1", "r4", 4, kam)
+	good := scopedUpsert("g1", "r4", 3, kam)
 	good.ResourceType = "note"
 
-	out, err := s.ApplyPush(ctx, "node-a", []models.Change{unknown, newer, unscoped, good}, federation.DefaultPolicies, nil)
+	out, err := s.ApplyPush(ctx, "node-a", []models.Change{unknown, unscoped, good}, federation.DefaultPolicies, nil)
 	if err != nil {
 		t.Fatalf("push: %v", err)
 	}
-	want := []models.ChangeOutcome{models.OutcomeRejected, models.OutcomeUpgradeRequired, models.OutcomeRejected, models.OutcomeApplied}
+	want := []models.ChangeOutcome{models.OutcomeRejected, models.OutcomeRejected, models.OutcomeApplied}
 	for i, w := range want {
 		if out[i].Outcome != w {
 			t.Errorf("change %d (%s): %+v, want %s", i, out[i].ChangeID, out[i], w)
 		}
 	}
-	if n, _ := s.GetNode(ctx, "node-a"); n.LastPushSeq != 4 {
-		t.Fatalf("last seq = %d, want 4", n.LastPushSeq)
+	if n, _ := s.GetNode(ctx, "node-a"); n.LastPushSeq != 3 {
+		t.Fatalf("last seq = %d, want 3", n.LastPushSeq)
 	}
 	out, _ = s.ApplyPush(ctx, "node-a", []models.Change{unknown}, federation.DefaultPolicies, nil)
 	if out[0].Outcome != models.OutcomeDuplicate {
 		t.Fatalf("resent unknown type: %+v, want duplicate", out[0])
+	}
+}
+
+func noteChange(id, resourceID string, seq int64, version int) models.Change {
+	ch := scopedUpsert(id, resourceID, seq, map[string]string{"site": "KAM-01"})
+	ch.ResourceType = "note"
+	ch.SchemaVersion = version
+	return ch
+}
+
+// A version mismatch is never final: nothing is recorded, the seq is not used
+// up, the node's later changes wait behind it, and once the version table
+// accepts the version, a resend of the same changeId is applied normally.
+// Node newer than the server: server_behind.
+func TestServerBehindHoldsUntilServerAcceptsVersion(t *testing.T) {
+	ctx := context.Background()
+	s := store.New(testPool(t))
+	registerNode(t, s, "node-a")
+	old := federation.Policies{"note": {Strategy: models.StrategyLastWriteWins, Versions: []int{1}}}
+
+	batch := []models.Change{noteChange("n1", "r1", 1, 2), noteChange("n2", "r2", 2, 1)}
+	out, err := s.ApplyPush(ctx, "node-a", batch, old, nil)
+	if err != nil {
+		t.Fatalf("push: %v", err)
+	}
+	if out[0].Outcome != models.OutcomeServerBehind || out[0].ExpectedSeq != 1 {
+		t.Fatalf("v2 on a v1 server: %+v, want server_behind expecting 1", out[0])
+	}
+	if out[1].Outcome != models.OutcomeHeldOutOfOrder || out[1].ExpectedSeq != 1 {
+		t.Fatalf("the change behind it: %+v, want held_out_of_order expecting 1", out[1])
+	}
+	if n, _ := s.GetNode(ctx, "node-a"); n.LastPushSeq != 0 {
+		t.Fatalf("a held change used up its seq: last = %d", n.LastPushSeq)
+	}
+	if _, err := s.GetResource(ctx, "note", "r1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("a held change was applied: %v", err)
+	}
+
+	// Still behind: a resend is held again, not answered duplicate.
+	out, _ = s.ApplyPush(ctx, "node-a", batch[:1], old, nil)
+	if out[0].Outcome != models.OutcomeServerBehind {
+		t.Fatalf("resend before the server upgrade: %+v", out[0])
+	}
+
+	// The server now accepts v2: the same changeIds go through in order.
+	upgraded := federation.Policies{"note": {Strategy: models.StrategyLastWriteWins, Versions: []int{1, 2}}}
+	out, err = s.ApplyPush(ctx, "node-a", batch, upgraded, nil)
+	if err != nil {
+		t.Fatalf("resend: %v", err)
+	}
+	for i := range batch {
+		if out[i].Outcome != models.OutcomeApplied {
+			t.Fatalf("resend %d after the server upgrade: %+v, want applied", i, out[i])
+		}
+	}
+	if out[0].SchemaVersion != 2 {
+		t.Errorf("stored version = %d, want 2", out[0].SchemaVersion)
+	}
+	if n, _ := s.GetNode(ctx, "node-a"); n.LastPushSeq != 2 {
+		t.Fatalf("last seq = %d, want 2", n.LastPushSeq)
+	}
+}
+
+// Node older than the server, no translator: upgrade_required, held the same
+// way. After the node upgrades it resends the same changeId at the new
+// version and it is applied; equally, adding a translator on the server lets
+// the old version through.
+func TestUpgradeRequiredHoldsUntilResentAtANewVersion(t *testing.T) {
+	ctx := context.Background()
+	s := store.New(testPool(t))
+	registerNode(t, s, "node-a")
+	registerNode(t, s, "node-b")
+	v2only := federation.Policies{"note": {Strategy: models.StrategyLastWriteWins, Versions: []int{2}}}
+
+	out, _ := s.ApplyPush(ctx, "node-a", []models.Change{noteChange("n1", "r1", 1, 1)}, v2only, nil)
+	if out[0].Outcome != models.OutcomeUpgradeRequired {
+		t.Fatalf("v1 on a v2-only server: %+v, want upgrade_required", out[0])
+	}
+	if n, _ := s.GetNode(ctx, "node-a"); n.LastPushSeq != 0 {
+		t.Fatalf("upgrade_required used up the seq: %d", n.LastPushSeq)
+	}
+	// The node upgrades and resends the same changeId at v2.
+	out, _ = s.ApplyPush(ctx, "node-a", []models.Change{noteChange("n1", "r1", 1, 2)}, v2only, nil)
+	if out[0].Outcome != models.OutcomeApplied {
+		t.Fatalf("resend at v2: %+v, want applied", out[0])
+	}
+
+	// node-b: held at v1, then the server gains a v1 -> v2 translator.
+	out, _ = s.ApplyPush(ctx, "node-b", []models.Change{noteChange("m1", "r2", 1, 1)}, v2only, nil)
+	if out[0].Outcome != models.OutcomeUpgradeRequired {
+		t.Fatalf("node-b v1: %+v", out[0])
+	}
+	translating := federation.Policies{"note": {Strategy: models.StrategyLastWriteWins, Versions: []int{2},
+		Translator: federation.NoopTranslator{From: []int{1}, To: 2}}}
+	out, _ = s.ApplyPush(ctx, "node-b", []models.Change{noteChange("m1", "r2", 1, 1)}, translating, nil)
+	if out[0].Outcome != models.OutcomeApplied || out[0].SchemaVersion != 2 {
+		t.Fatalf("resend after adding a translator: %+v, want applied at v2", out[0])
+	}
+}
+
+func TestOperatorCanSetNodeSeq(t *testing.T) {
+	ctx := context.Background()
+	pool := testPool(t)
+	s := store.New(pool)
+	registerNode(t, s, "node-a")
+	pol := onePolicy(models.StrategyLastWriteWins)
+	kam := map[string]string{"site": "KAM-01"}
+	sink := &capturingSink{}
+
+	// A node joining with its own counter at 41: its next change is 42.
+	n, err := s.SetNodeLastPushSeq(ctx, "node-a", 41, "ops@example", sink)
+	if err != nil {
+		t.Fatalf("set seq: %v", err)
+	}
+	if n.LastPushSeq != 41 || n.SeqSetBy != "ops@example" || n.SeqSetAt == nil {
+		t.Fatalf("node after set = %+v, want lastPushSeq 41 set by ops@example", n)
+	}
+	if got, _ := s.GetNode(ctx, "node-a"); got.SeqSetBy != "ops@example" || got.LastPushSeq != 41 {
+		t.Fatalf("stored node = %+v", got)
+	}
+	var evType, payload string
+	if err := pool.QueryRow(ctx, `SELECT event_type, payload::text FROM federation_event_outbox`).Scan(&evType, &payload); err != nil {
+		t.Fatalf("audit event: %v", err)
+	}
+	if evType != store.EventNodeSeqSet {
+		t.Fatalf("event type %q", evType)
+	}
+	for _, want := range []string{`"setBy": "ops@example"`, `"lastPushSeq": 41`, `"previousLastPushSeq": 0`} {
+		if !strings.Contains(payload, want) {
+			t.Errorf("event payload %s lacks %s", payload, want)
+		}
+	}
+
+	out, _ := s.ApplyPush(ctx, "node-a", []models.Change{scopedUpsert("c1", "r1", 1, kam)}, pol, nil)
+	if out[0].Outcome != models.OutcomeRejected || out[0].ExpectedSeq != 42 {
+		t.Fatalf("seq 1 after set to 41: %+v, want rejected expecting 42", out[0])
+	}
+	out, _ = s.ApplyPush(ctx, "node-a", []models.Change{scopedUpsert("c42", "r1", 42, kam)}, pol, nil)
+	if out[0].Outcome != models.OutcomeApplied {
+		t.Fatalf("seq 42: %+v", out[0])
+	}
+
+	// A rebuilt node restarts at 1.
+	if _, err := s.SetNodeLastPushSeq(ctx, "node-a", 0, "ops@example", nil); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	out, _ = s.ApplyPush(ctx, "node-a", []models.Change{scopedUpsert("fresh-1", "r2", 1, kam)}, pol, nil)
+	if out[0].Outcome != models.OutcomeApplied {
+		t.Fatalf("seq 1 after reset: %+v", out[0])
+	}
+
+	if _, err := s.SetNodeLastPushSeq(ctx, "node-a", -1, "ops", nil); !errors.Is(err, store.ErrInvalidSeq) {
+		t.Errorf("negative seq: err = %v", err)
+	}
+	if _, err := s.SetNodeLastPushSeq(ctx, "ghost", 3, "ops", nil); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("unknown node: err = %v", err)
 	}
 }
 

@@ -22,3 +22,17 @@ func TestSetNodeScopeNeedsAnExplicitList(t *testing.T) {
 		}
 	}
 }
+
+// The seq endpoint refuses a body that does not state the seq, and a
+// negative one, before touching the store.
+func TestSetNodeSeqValidatesBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	api := &API{Cfg: config.Config{}}
+	r := gin.New()
+	r.PUT("/v1/nodes/:nodeId/seq", api.SetNodeSeq)
+	for _, body := range []string{`{}`, `{"lastPushSeq":null}`, `{"lastPushSeq":-1}`, `{"lastPushSeq":"7"}`, `not json`} {
+		if w := do(r, http.MethodPut, "/v1/nodes/node-a/seq", body); w.Code != http.StatusBadRequest {
+			t.Errorf("body %s: status %d, want 400", body, w.Code)
+		}
+	}
+}

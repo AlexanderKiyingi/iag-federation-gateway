@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -229,6 +230,41 @@ func (a *API) ReleaseNode(c *gin.Context) {
 		apierr.Internal(c, "release node failed")
 		return
 	}
+	c.JSON(http.StatusOK, node)
+}
+
+// ------------------------------------------------------------------ node seq
+
+type nodeSeqRequest struct {
+	LastPushSeq *int64 `json:"lastPushSeq"`
+}
+
+// SetNodeSeq sets the last settled push seq for a node, so its next change
+// must carry lastPushSeq+1: for a rebuilt node whose counter restarted, or a
+// node joining with its own counter. Operator action (federation.manage); the
+// operator is recorded on the node and in a federation.node.seq_set event.
+func (a *API) SetNodeSeq(c *gin.Context) {
+	var req nodeSeqRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		apierr.BadRequest(c, "invalid JSON body")
+		return
+	}
+	if req.LastPushSeq == nil || *req.LastPushSeq < 0 {
+		apierr.BadRequest(c, `lastPushSeq is required and must be 0 or more, e.g. {"lastPushSeq": 0}`)
+		return
+	}
+	nodeID := c.Param("nodeId")
+	actor := auth.ActorName(c)
+	node, err := a.Store.SetNodeLastPushSeq(c.Request.Context(), nodeID, *req.LastPushSeq, actor, a.Outbox)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		apierr.NotFound(c, "node not found")
+		return
+	case err != nil:
+		apierr.Internal(c, "set node seq failed")
+		return
+	}
+	slog.Info("node push seq set by operator", "nodeId", nodeID, "lastPushSeq", node.LastPushSeq, "setBy", actor)
 	c.JSON(http.StatusOK, node)
 }
 

@@ -89,12 +89,34 @@ func TestAdmitOmittedVersionIsOne(t *testing.T) {
 	}
 }
 
-func TestAdmitUnsupportedVersionNeedsUpgrade(t *testing.T) {
+// A node newer than the server: server_behind. A node older than the server
+// with no translator: upgrade_required. Both are holds, never final.
+func TestAdmitVersionMismatchDirections(t *testing.T) {
 	for _, v := range []int{2, 7} {
 		a := DefaultPolicies.Admit(scoped("payment", v))
-		if a.Outcome != models.OutcomeUpgradeRequired {
-			t.Errorf("v%d: outcome %q, want upgrade_required", v, a.Outcome)
+		if a.Outcome != models.OutcomeServerBehind || !a.Held() {
+			t.Errorf("payment v%d: %+v, want held server_behind", v, a)
 		}
+	}
+	p := Policies{"note": {Strategy: models.StrategyLastWriteWins, Versions: []int{2, 4}}}
+	for v, want := range map[int]models.ChangeOutcome{
+		1: models.OutcomeUpgradeRequired, // older than all, no translator
+		3: models.OutcomeUpgradeRequired, // in between, not accepted
+		5: models.OutcomeServerBehind,    // newer than all
+	} {
+		a := p.Admit(scoped("note", v))
+		if a.Outcome != want || !a.Held() {
+			t.Errorf("note v%d: %+v, want held %s", v, a, want)
+		}
+	}
+	for _, v := range []int{2, 4} {
+		if a := p.Admit(scoped("note", v)); !a.Admitted() || a.Held() {
+			t.Errorf("note v%d: %+v, want admitted", v, a)
+		}
+	}
+	// Refusals that are not about versions are final, not holds.
+	if a := p.Admit(scoped("spaceship", 1)); a.Held() {
+		t.Errorf("unknown type must not be a hold: %+v", a)
 	}
 }
 
@@ -112,9 +134,15 @@ func TestAdmitTranslatorUpConverts(t *testing.T) {
 	if !a.Admitted() || a.Change.SchemaVersion != 2 || string(a.Change.Payload) != `{"v":2}` {
 		t.Fatalf("translated: %+v", a)
 	}
-	// A version the translator does not handle still needs an upgrade.
-	if a := p.Admit(scoped("note", 3)); a.Outcome != models.OutcomeUpgradeRequired {
+	// A version newer than the table is the server's problem, translator or not.
+	if a := p.Admit(scoped("note", 3)); a.Outcome != models.OutcomeServerBehind {
 		t.Fatalf("v3: %+v", a)
+	}
+	// An older version the translator does not handle still needs an upgrade.
+	q := Policies{"note": {Strategy: models.StrategyLastWriteWins, Versions: []int{3},
+		Translator: NoopTranslator{From: []int{2}, To: 3}}}
+	if a := q.Admit(scoped("note", 1)); a.Outcome != models.OutcomeUpgradeRequired {
+		t.Fatalf("v1 without a translation: %+v", a)
 	}
 }
 
@@ -136,8 +164,8 @@ func TestAdmitTranslatorFailures(t *testing.T) {
 			return nil, 0, errors.New("payload has no qty")
 		}),
 	}}
-	if a := broken.Admit(scoped("note", 1)); a.Outcome != models.OutcomeRejected {
-		t.Errorf("translator error: %+v, want rejected", a)
+	if a := broken.Admit(scoped("note", 1)); a.Outcome != models.OutcomeRejected || a.Held() {
+		t.Errorf("translator error: %+v, want rejected (final)", a)
 	}
 	wrongTarget := Policies{"note": {
 		Strategy: models.StrategyLastWriteWins, Versions: []int{2},

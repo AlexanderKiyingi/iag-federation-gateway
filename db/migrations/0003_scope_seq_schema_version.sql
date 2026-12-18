@@ -24,8 +24,12 @@ CREATE TABLE IF NOT EXISTS federation_node_scope (
 
 -- The highest node seq the gateway has settled for each node. Push settles a
 -- node's changes strictly in seq order.
+-- seq_set_by / seq_set_at record the operator who last set it by hand
+-- (PUT /v1/nodes/:nodeId/seq), e.g. for a rebuilt node.
 ALTER TABLE federation_nodes
-    ADD COLUMN IF NOT EXISTS last_push_seq BIGINT NOT NULL DEFAULT 0;
+    ADD COLUMN IF NOT EXISTS last_push_seq BIGINT NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS seq_set_by    TEXT,
+    ADD COLUMN IF NOT EXISTS seq_set_at    TIMESTAMPTZ;
 
 -- Scope tags and payload schema version travel with every log entry, and with
 -- every parked conflict so that resolving it writes a deliverable log entry.
