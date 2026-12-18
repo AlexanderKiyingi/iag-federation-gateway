@@ -80,10 +80,16 @@ func main() {
 
 	// --- inbound auth ---
 	verifier := platformauth.NewVerifier(cfg.JWKSURL, cfg.JWTIssuer, cfg.Audience)
-	// A transient JWKS failure must not crash-loop the container. Degrade to the
-	// background refresh loop and fail requests closed until keys load.
-	bootstrapJWKS(verifier)
-	go jwksRefreshLoop(ctx, verifier)
+	// A JWKS failure must neither crash-loop the container nor hold up the
+	// listener: bootstrapping inline kept /ready down for up to two minutes,
+	// longer than Railway's 30 s healthcheck, so an unreachable auth service
+	// failed every deploy. Fetch keys in the background; until they load the
+	// verifier has no keys and every authenticated request is rejected.
+	slog.Info("jwks source", "url", cfg.JWKSURL, "issuer", cfg.JWTIssuer)
+	go func() {
+		bootstrapJWKS(verifier)
+		jwksRefreshLoop(ctx, verifier)
+	}()
 
 	if cfg.ServiceClientSecret != "" {
 		go registerPermissionsLoop(ctx, cfg)
