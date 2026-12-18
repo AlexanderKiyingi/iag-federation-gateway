@@ -20,6 +20,7 @@ import (
 
 	"github.com/iag/federation-gateway/internal/events"
 	"github.com/iag/federation-gateway/internal/federation"
+	"github.com/iag/federation-gateway/internal/livepull"
 	"github.com/iag/federation-gateway/internal/models"
 )
 
@@ -693,7 +694,22 @@ func applyChange(
 		RETURNING cursor`,
 		ch.ResourceType, ch.ResourceID, string(ch.Op), revision, payload, nodeID,
 		string(scope), schemaVersionOrOne(ch.SchemaVersion)).Scan(&cursor)
-	return revision, cursor, err
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := notifyLogWritten(ctx, tx, cursor); err != nil {
+		return 0, 0, err
+	}
+	return revision, cursor, nil
+}
+
+// notifyLogWritten wakes long-polling pulls. It runs in the transaction that
+// wrote the log row: Postgres delivers the notification only on commit, so a
+// waiter is never woken for a row it cannot yet read, and a rolled-back write
+// wakes no one. Every federation_log insert must call it.
+func notifyLogWritten(ctx context.Context, tx pgx.Tx, cursor int64) error {
+	_, err := tx.Exec(ctx, `SELECT pg_notify($1, $2)`, livepull.Channel, fmt.Sprint(cursor))
+	return err
 }
 
 func recordConflict(ctx context.Context, tx pgx.Tx, nodeID string, ch models.Change, current models.Resource) (string, error) {

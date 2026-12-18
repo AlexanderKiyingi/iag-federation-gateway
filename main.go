@@ -24,6 +24,7 @@ import (
 	"github.com/iag/federation-gateway/internal/events"
 	"github.com/iag/federation-gateway/internal/federation"
 	"github.com/iag/federation-gateway/internal/handlers"
+	"github.com/iag/federation-gateway/internal/livepull"
 	"github.com/iag/federation-gateway/internal/middleware"
 	"github.com/iag/federation-gateway/internal/migrate"
 	"github.com/iag/federation-gateway/internal/models"
@@ -118,11 +119,23 @@ func main() {
 		slog.Info("event bus enabled", "brokers", cfg.KafkaBrokers, "outbox", true)
 	}
 
+	// --- live pull ---
+	// One dedicated LISTEN connection per process wakes every held pull when
+	// the federation log grows. Its context ends before the HTTP server shuts
+	// down, so held pulls answer at once instead of holding shutdown open.
+	liveCtx, stopLive := context.WithCancel(ctx)
+	defer stopLive()
+	live := livepull.New(livepull.ConnectWith(pool.Config().ConnConfig))
+	go live.Run(liveCtx)
+
 	// --- HTTP ---
-	api := &handlers.API{Cfg: cfg, Store: st, Events: eventBus, Outbox: outboxStore}
+	api := &handlers.API{Cfg: cfg, Store: st, Events: eventBus, Outbox: outboxStore, Live: live}
 	platformAuth := middleware.NewPlatformAuth(verifier)
 	engine := router.New(router.Options{Cfg: cfg, API: api, PlatformAuth: platformAuth})
 
+	// ReadTimeout and WriteTimeout are the 30 s every route gets. A pull held
+	// open with wait=N lifts its own connection's deadlines to N+30 s through
+	// http.ResponseController (handlers.API.Pull); nothing else can.
 	srv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           engine,
@@ -157,6 +170,7 @@ func main() {
 
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancelShutdown()
+	stopLive()
 	_ = srv.Shutdown(shutdownCtx)
 	cancelApp()
 	slog.Info("graceful shutdown complete")

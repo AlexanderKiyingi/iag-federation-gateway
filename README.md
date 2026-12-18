@@ -123,7 +123,7 @@ All `/v1` routes require a Bearer token with `aud=iag.federation-gateway`.
 | `PUT` | `/v1/nodes/:nodeId/scope` | `federation.manage` |
 | `PUT` | `/v1/nodes/:nodeId/seq` | `federation.manage` |
 | `POST` | `/v1/sync/push` | `federation.sync` |
-| `GET` | `/v1/sync/pull?nodeId=&cursor=&limit=` | `federation.sync` |
+| `GET` | `/v1/sync/pull?nodeId=&cursor=&limit=&wait=` | `federation.sync` |
 | `POST` | `/v1/sync/ack` | `federation.sync` |
 | `GET` | `/v1/resources/:type/:id` | `federation.view` |
 | `GET` | `/v1/conflicts?state=pending` | `federation.view` |
@@ -239,6 +239,35 @@ The operator is recorded on the node (`seqSetBy`, `seqSetAt`) and in a
 Lowering it is safe for resends: replay is keyed on `changeId`, so an already
 settled change is still answered `duplicate`.
 
+### Live pull (long-poll)
+
+`GET /v1/sync/pull?nodeId=…&cursor=…&wait=60` holds the request open while
+there is nothing new in the node's scope after `cursor`, for up to `wait`
+seconds (whole seconds, 0–60; higher values are treated as 60). It answers as
+soon as a change the node may see is written, with the same page an immediate
+pull would return, or with an empty page (`count: 0`, `nextCursor` = the
+cursor sent) when the wait runs out. A node simply pulls again from
+`nextCursor` in a loop. Without `wait`, or with `wait=0`, pull answers at once
+as before.
+
+- Every write to `federation_log` sends `pg_notify('federation_log', cursor)`
+  in the same transaction, so it is announced only once committed.
+- Each gateway process keeps one dedicated `LISTEN` connection (outside the
+  pool) and wakes every held pull in the process. A woken pull re-runs its own
+  scoped query, so a change outside the node's scope wakes it but is never
+  returned to it.
+- If the listener connection drops, it reconnects with backoff (0.5 s up to
+  30 s); meanwhile held pulls re-read the log every second.
+- A client that disconnects ends its wait. On shutdown, held pulls answer at
+  once with what they have.
+- The server's read and write timeouts stay 30 s for every route. A held pull
+  extends its own connection's deadlines to `wait + 30 s` (through
+  `http.ResponseController`). Anything in front of the gateway (the
+  api-gateway route) needs a timeout above 90 s.
+
+Target: a change pushed by one node reaches a connected node in well under
+5 s (the tests measure under 1 s).
+
 ## Configuration
 
 | Variable | Default | Notes |
@@ -256,8 +285,17 @@ settled change is still answered `duplicate`.
 
 ```sh
 go test ./...                       # merge rules, config, routing
-TEST_DATABASE_URL=postgres://... go test ./internal/store/...   # real schema + queries
+TEST_DATABASE_URL=postgres://... go test ./...   # + real schema, queries, LISTEN and HTTP
 ```
+
+The store tests use `TEST_DATABASE_URL` itself; the handler and listener
+tests use their own databases next to it (`<db>_handlers`, `<db>_livepull`,
+created on first use by `internal/testdb`), because packages run in parallel
+and each one empties the tables. The long-poll tests run the real pull handler behind a real
+`http.Server` with a live `LISTEN` connection: a held pull answers within 1 s
+of another node's push, times out empty, stops when the client disconnects,
+is not handed an out-of-scope change, outlives the server's 30 s timeouts, and
+falls back to polling with no listener.
 
 The store tests skip without `TEST_DATABASE_URL`, so CI without Postgres stays
 green. They cover migration idempotency, the push/pull round-trip, `changeId`
