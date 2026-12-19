@@ -127,10 +127,12 @@ func TestDecide_otherNodeStaleIsRealConflict(t *testing.T) {
 	}
 }
 
-func TestDecide_unknownStrategyFallsBackToLastWriteWins(t *testing.T) {
+// With strategies now per resource type there is no global default to fall
+// back on; an unrecognised one must park, never guess a winner.
+func TestDecide_unknownStrategyParks(t *testing.T) {
 	d := Decide("node-a", change(3, t1), resource(5, "node-b", t0), true, models.Strategy("nonsense"))
-	if d.Verdict != Apply {
-		t.Fatalf("unknown strategy: got %+v, want last-write-wins behaviour", d)
+	if d.Verdict != Park {
+		t.Fatalf("unknown strategy: got %+v, want Park", d)
 	}
 }
 
@@ -139,5 +141,13 @@ func TestChangeNormalize(t *testing.T) {
 	c.Normalize()
 	if c.ResourceType != "delivery_note" || c.ResourceID != "dn-1" || c.ChangeID != "x" {
 		t.Fatalf("normalize = %+v", c)
+	}
+}
+
+func TestChangeNormalizeScope(t *testing.T) {
+	c := models.Change{Scope: map[string]string{" Site ": " KAM-01 ", "empty": " ", "": "x"}}
+	c.Normalize()
+	if len(c.Scope) != 1 || c.Scope["site"] != "KAM-01" {
+		t.Fatalf("scope = %v, want only site=KAM-01 (key lowercased, value kept)", c.Scope)
 	}
 }

@@ -10,7 +10,6 @@ import (
 	"github.com/iag/federation-gateway/internal/config"
 	"github.com/iag/federation-gateway/internal/handlers"
 	"github.com/iag/federation-gateway/internal/middleware"
-	"github.com/iag/federation-gateway/internal/models"
 	"github.com/iag/federation-gateway/internal/platformauth"
 )
 
@@ -18,11 +17,10 @@ func testRouter(t *testing.T) *gin.Engine {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	cfg := config.Config{
-		ServiceName:      "federation-gateway",
-		Audience:         "iag.federation-gateway",
-		ConflictStrategy: models.StrategyLastWriteWins,
-		MaxPushBatch:     200,
-		MaxPullBatch:     500,
+		ServiceName:  "federation-gateway",
+		Audience:     "iag.federation-gateway",
+		MaxPushBatch: 200,
+		MaxPullBatch: 500,
 	}
 	// A verifier with no keys loaded: every token fails closed, which is the
 	// behaviour under test for the protected routes.
@@ -57,6 +55,9 @@ func TestV1RequiresAuth(t *testing.T) {
 		{http.MethodPost, "/v1/nodes/register"},
 		{http.MethodPatch, "/v1/nodes/node-a/status"},
 		{http.MethodDelete, "/v1/nodes/node-a/owner"},
+		{http.MethodGet, "/v1/nodes/node-a/scope"},
+		{http.MethodPut, "/v1/nodes/node-a/scope"},
+		{http.MethodPut, "/v1/nodes/node-a/seq"},
 		{http.MethodPost, "/v1/sync/push"},
 		{http.MethodGet, "/v1/sync/pull"},
 		{http.MethodPost, "/v1/sync/ack"},

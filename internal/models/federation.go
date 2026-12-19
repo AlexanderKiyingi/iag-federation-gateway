@@ -44,8 +44,18 @@ type Node struct {
 	Status         NodeStatus `json:"status"`
 	LastSeenAt     *time.Time `json:"lastSeenAt,omitempty"`
 	LastCursor     int64      `json:"lastCursor"` // highest change cursor this node has acknowledged
-	RegisteredAt   time.Time  `json:"registeredAt"`
-	UpdatedAt      time.Time  `json:"updatedAt"`
+	// LastPushSeq is the highest node sequence number the gateway has settled
+	// for this node. The next change the node pushes must carry LastPushSeq+1.
+	LastPushSeq int64 `json:"lastPushSeq"`
+	// SeqSetBy and SeqSetAt record the operator who last set LastPushSeq by
+	// hand (PUT /v1/nodes/:nodeId/seq), and when.
+	// Site is the site claim in the node's token at its last registration
+	// (empty if its token carries none).
+	Site         string     `json:"site,omitempty"`
+	SeqSetBy     string     `json:"seqSetBy,omitempty"`
+	SeqSetAt     *time.Time `json:"seqSetAt,omitempty"`
+	RegisteredAt time.Time  `json:"registeredAt"`
+	UpdatedAt    time.Time  `json:"updatedAt"`
 }
 
 // CanPush reports whether the node is permitted to submit changes.
@@ -93,6 +103,40 @@ type Change struct {
 	// the last-write-wins strategy, and never trusted for ordering the log —
 	// edge clocks drift, so the authoritative order is the server cursor.
 	UpdatedAt time.Time `json:"updatedAt"`
+	// Seq is the node's own counter for its outgoing changes: 1, 2, 3, ...
+	// with no gaps. The gateway settles a node's changes strictly in this
+	// order; a change that arrives after a gap is held until the missing one
+	// arrives.
+	Seq int64 `json:"seq"`
+	// SchemaVersion is the version of the payload's shape for ResourceType.
+	// Omitted (0) means version 1, the only version that existed before the
+	// field was added.
+	SchemaVersion int `json:"schemaVersion,omitempty"`
+	// Scope tags say which sites (or other partitions) this change belongs to,
+	// e.g. {"site":"KAM-01"}. Pull hands a change only to nodes whose scope
+	// rows match one of its tags. Required: an untagged change could never be
+	// delivered to anyone.
+	Scope map[string]string `json:"scope,omitempty"`
+	// UserID is the user who made the change at the site. A type applied
+	// through its owning service requires it: the service records the change
+	// as that user (X-On-Behalf-Of).
+	UserID string `json:"userId,omitempty"`
+	// ParentChangeID names an earlier change from the same node this one
+	// depends on (a payment against a collection). If the parent was rejected
+	// this change is rejected too (parent_rejected); while the parent is not
+	// settled, this change is held.
+	ParentChangeID string `json:"parentChangeId,omitempty"`
+	// NodeID is the pushing node, set by the gateway (never read from the
+	// request body).
+	NodeID string `json:"-"`
+}
+
+// EffectiveSchemaVersion is SchemaVersion with the omitted value read as 1.
+func (c Change) EffectiveSchemaVersion() int {
+	if c.SchemaVersion == 0 {
+		return 1
+	}
+	return c.SchemaVersion
 }
 
 // Normalize trims and lowercases the identity fields so that "Invoice" and
@@ -101,7 +145,40 @@ func (c *Change) Normalize() {
 	c.ResourceType = strings.ToLower(strings.TrimSpace(c.ResourceType))
 	c.ResourceID = strings.TrimSpace(c.ResourceID)
 	c.ChangeID = strings.TrimSpace(c.ChangeID)
+	c.UserID = strings.TrimSpace(c.UserID)
+	c.ParentChangeID = strings.TrimSpace(c.ParentChangeID)
+	if len(c.Scope) > 0 {
+		norm := make(map[string]string, len(c.Scope))
+		for k, v := range c.Scope {
+			k, v = strings.ToLower(strings.TrimSpace(k)), strings.TrimSpace(v)
+			if k == "" || v == "" {
+				continue
+			}
+			norm[k] = v
+		}
+		c.Scope = norm
+	}
 }
+
+// ScopeTag is one scope row for a node, e.g. {key: "site", value: "KAM-01"}.
+// A value of "*" matches every value of that key.
+type ScopeTag struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+	// Source is where the row came from: ScopeSourceAdmin (the operator scope
+	// PUT) or ScopeSourceClaim (the site claim in the node's token). Read-only:
+	// ignored on input.
+	Source string `json:"source,omitempty"`
+}
+
+// Scope row sources.
+const (
+	ScopeSourceAdmin = "admin"
+	ScopeSourceClaim = "claim"
+)
+
+// ScopeWildcard as a node scope value matches any value of its key.
+const ScopeWildcard = "*"
 
 // ChangeOutcome is the per-item result the gateway returns for a pushed change.
 type ChangeOutcome string
@@ -118,9 +195,45 @@ const (
 	// human. The central record is unchanged.
 	OutcomeConflictPending ChangeOutcome = "conflict_pending"
 	// OutcomeRejected means the change was refused (stale under server-wins,
-	// suspended node, invalid payload).
+	// suspended node, invalid payload, unknown resource type).
 	OutcomeRejected ChangeOutcome = "rejected"
+	// OutcomeUpgradeRequired means the change's schemaVersion is older than
+	// the gateway accepts for its resource type and no translator converts
+	// it. Like a gap, it is not final: nothing is recorded, the seq is not
+	// used up, and this change and the node's later ones wait. The node keeps
+	// them queued and resends them after it upgrades.
+	OutcomeUpgradeRequired ChangeOutcome = "upgrade_required"
+	// OutcomeServerBehind means the change's schemaVersion is newer than the
+	// gateway accepts: the server needs upgrading. Held exactly like
+	// upgrade_required; the node resends once the server accepts the version.
+	OutcomeServerBehind ChangeOutcome = "server_behind"
+	// OutcomeHeldOutOfOrder means the change's seq is past the next expected
+	// one: an earlier change from the node is missing. Nothing was recorded;
+	// the node must send the missing change and then resend this one.
+	OutcomeHeldOutOfOrder ChangeOutcome = "held_out_of_order"
+	// OutcomeRetryLater means the owning service could not take the change
+	// now (it was down, slow or busy). Like a gap it is not final: nothing is
+	// recorded, the seq is not used up, and the node's later changes wait.
+	// The node resends it.
+	OutcomeRetryLater ChangeOutcome = "retry_later"
+	// OutcomeHeldForParent means the change's parentChangeId has not settled
+	// yet (not received, or parked as a conflict). Held like a gap.
+	OutcomeHeldForParent ChangeOutcome = "held_for_parent"
 )
+
+// ReasonParentRejected is the reason on a change rejected because its parent
+// was.
+const ReasonParentRejected = "parent_rejected"
+
+// Applied is what the owning service saved for an applied change: its id and
+// official number replace the node's provisional ones.
+type Applied struct {
+	// By names the service that applied it.
+	By       string          `json:"by,omitempty"`
+	ServerID string          `json:"serverId,omitempty"`
+	Number   string          `json:"number,omitempty"`
+	Data     json.RawMessage `json:"data,omitempty"`
+}
 
 // PushResult is the outcome for a single submitted change.
 type PushResult struct {
@@ -130,6 +243,17 @@ type PushResult struct {
 	Cursor     int64         `json:"cursor,omitempty"`     // log position, for the node's watermark
 	ConflictID string        `json:"conflictId,omitempty"` // set when a conflict was recorded
 	Reason     string        `json:"reason,omitempty"`
+	Seq        int64         `json:"seq,omitempty"` // the change's node sequence number, echoed
+	// ExpectedSeq is set on held_out_of_order (and on a reused seq): the seq
+	// the gateway is waiting for from this node.
+	ExpectedSeq int64 `json:"expectedSeq,omitempty"`
+	// SchemaVersion is the version the change was stored at, after any
+	// translation.
+	SchemaVersion int `json:"schemaVersion,omitempty"`
+	// ErrorCode is the owning service's error code on a change it rejected.
+	ErrorCode string `json:"errorCode,omitempty"`
+	// Applied is set when the owning service applied the change.
+	Applied *Applied `json:"applied,omitempty"`
 }
 
 // LogEntry is one applied change in the append-only federation log. Nodes pull
@@ -144,6 +268,16 @@ type LogEntry struct {
 	Payload      json.RawMessage `json:"payload,omitempty"`
 	OriginNodeID string          `json:"originNodeId"`
 	AppliedAt    time.Time       `json:"appliedAt"`
+	// SchemaVersion is the payload's shape version for ResourceType.
+	SchemaVersion int `json:"schemaVersion"`
+	// Scope is the change's scope tags; pull uses them to pick recipients.
+	Scope map[string]string `json:"scope"`
+	// ChangeID is the node change that produced the entry (empty for entries
+	// written before migration 0004, and for conflict resolutions).
+	ChangeID string `json:"changeId,omitempty"`
+	// Applied is set when the owning service applied the change: other nodes
+	// and the origin see the official id and number.
+	Applied *Applied `json:"applied,omitempty"`
 }
 
 // ConflictState is the lifecycle of a parked conflict.
@@ -185,6 +319,13 @@ type Conflict struct {
 	ResolvedBy     string          `json:"resolvedBy,omitempty"`
 	ResolvedAt     *time.Time      `json:"resolvedAt,omitempty"`
 	DetectedAt     time.Time       `json:"detectedAt"`
+	// SchemaVersion and Scope come from the parked change, so a resolution
+	// that applies the node's side writes a log entry nodes can receive.
+	SchemaVersion int               `json:"schemaVersion"`
+	Scope         map[string]string `json:"scope"`
+	// UserID is the parked change's user, so a resolution in the node's
+	// favour is applied through the owning service as that user.
+	UserID string `json:"userId,omitempty"`
 }
 
 // Strategy is the automatic conflict-resolution policy.

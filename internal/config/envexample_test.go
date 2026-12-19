@@ -24,8 +24,8 @@ func TestShippedEnvExamplesLoad(t *testing.T) {
 			if cfg.Audience == "" || cfg.DatabaseURL == "" {
 				t.Fatalf("%s loaded but left required fields empty: %+v", path, cfg)
 			}
-			if !cfg.ConflictStrategy.Valid() {
-				t.Fatalf("%s sets an invalid CONFLICT_STRATEGY: %q", path, cfg.ConflictStrategy)
+			if _, set := parseEnvFile(t, path)["CONFLICT_STRATEGY"]; set {
+				t.Fatalf("%s still sets CONFLICT_STRATEGY, which the per-type policy table replaced", path)
 			}
 		})
 	}
@@ -52,14 +52,6 @@ func TestProductionRejectsDevelopmentDefaults(t *testing.T) {
 	t.Setenv("SERVICE_CLIENT_SECRET", strings.Repeat("s", 32))
 	if _, err := Load(); err != nil {
 		t.Fatalf("production with corrected values should boot: %v", err)
-	}
-}
-
-func TestInvalidConflictStrategyIsRejected(t *testing.T) {
-	t.Setenv("DATABASE_URL", "postgres://x/y")
-	t.Setenv("CONFLICT_STRATEGY", "whatever")
-	if _, err := Load(); err == nil {
-		t.Fatal("an unrecognised CONFLICT_STRATEGY must fail at boot, not silently change merge behaviour")
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	fgdb "github.com/iag/federation-gateway/db"
+	"github.com/iag/federation-gateway/internal/federation"
 	"github.com/iag/federation-gateway/internal/migrate"
 	"github.com/iag/federation-gateway/internal/models"
 	"github.com/iag/federation-gateway/internal/store"
@@ -47,7 +48,8 @@ func testPool(t *testing.T) *pgxpool.Pool {
 	// re-used, so only the data is reset.
 	if _, err := pool.Exec(ctx, `
 		TRUNCATE federation_conflicts, federation_changes, federation_log,
-		         federation_resources, federation_nodes, federation_event_outbox
+		         federation_resources, federation_node_scope, federation_nodes,
+		         federation_event_outbox
 		RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
@@ -78,6 +80,49 @@ func upsert(changeID, resourceID string, base int64, stamp time.Time, body strin
 		BaseRevision: base,
 		UpdatedAt:    stamp,
 		Payload:      json.RawMessage(body),
+		Scope:        map[string]string{"site": "KAM-01"},
+	}
+}
+
+// onePolicy is a table holding only delivery_note, the type these tests push,
+// settled by strategy.
+func onePolicy(strategy models.Strategy) federation.Policies {
+	return federation.Policies{"delivery_note": {Strategy: strategy, Versions: []int{1}}}
+}
+
+type sink interface {
+	EnqueueTx(ctx context.Context, tx pgx.Tx, eventType, key string, payload any) error
+}
+
+// applyPush pushes changes as nodeID under a delivery_note-only policy table.
+// Changes without a seq get the node's next ones, so tests that are not about
+// ordering need not count.
+func applyPush(ctx context.Context, s *store.Store, nodeID string, changes []models.Change,
+	strategy models.Strategy, events sink) ([]models.PushResult, error) {
+	node, err := s.GetNode(ctx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	next := node.LastPushSeq
+	out := make([]models.Change, len(changes))
+	for i, ch := range changes {
+		if ch.Seq == 0 {
+			next++
+			ch.Seq = next
+		}
+		out[i] = ch
+	}
+	return s.ApplyPush(ctx, nodeID, out, onePolicy(strategy), events)
+}
+
+func setScope(t *testing.T, s *store.Store, nodeID string, kv ...string) {
+	t.Helper()
+	var tags []models.ScopeTag
+	for i := 0; i+1 < len(kv); i += 2 {
+		tags = append(tags, models.ScopeTag{Key: kv[i], Value: kv[i+1]})
+	}
+	if _, err := s.SetNodeScope(context.Background(), nodeID, tags); err != nil {
+		t.Fatalf("set scope %s: %v", nodeID, err)
 	}
 }
 
@@ -111,7 +156,7 @@ func TestPushApplyPullRoundTrip(t *testing.T) {
 	sink := &capturingSink{}
 
 	now := time.Now().UTC()
-	res, err := s.ApplyPush(ctx, "node-a",
+	res, err := applyPush(ctx, s, "node-a",
 		[]models.Change{upsert("c1", "dn-1", 0, now, `{"qty":10}`)},
 		models.StrategyLastWriteWins, sink)
 	if err != nil {
@@ -132,7 +177,9 @@ func TestPushApplyPullRoundTrip(t *testing.T) {
 		t.Fatalf("resource = %+v", got)
 	}
 
-	// A second node pulls the delta.
+	// A second node at the same site pulls the delta.
+	registerNode(t, s, "node-b")
+	setScope(t, s, "node-b", "site", "KAM-01")
 	entries, err := s.Pull(ctx, 0, 100, "node-b")
 	if err != nil {
 		t.Fatalf("pull: %v", err)
@@ -140,8 +187,12 @@ func TestPushApplyPullRoundTrip(t *testing.T) {
 	if len(entries) != 1 || entries[0].ResourceID != "dn-1" {
 		t.Fatalf("pull = %+v, want the one change", entries)
 	}
+	if entries[0].Scope["site"] != "KAM-01" || entries[0].SchemaVersion != 1 {
+		t.Fatalf("pulled entry lost its scope or schema version: %+v", entries[0])
+	}
 
 	// The author must not receive its own write back.
+	setScope(t, s, "node-a", "site", "KAM-01")
 	own, err := s.Pull(ctx, 0, 100, "node-a")
 	if err != nil {
 		t.Fatalf("pull own: %v", err)
@@ -159,11 +210,11 @@ func TestPushIsIdempotentOnChangeID(t *testing.T) {
 	now := time.Now().UTC()
 	ch := upsert("dup-1", "dn-2", 0, now, `{"qty":1}`)
 
-	first, err := s.ApplyPush(ctx, "node-a", []models.Change{ch}, models.StrategyLastWriteWins, nil)
+	first, err := applyPush(ctx, s, "node-a", []models.Change{ch}, models.StrategyLastWriteWins, nil)
 	if err != nil {
 		t.Fatalf("first push: %v", err)
 	}
-	second, err := s.ApplyPush(ctx, "node-a", []models.Change{ch}, models.StrategyLastWriteWins, nil)
+	second, err := applyPush(ctx, s, "node-a", []models.Change{ch}, models.StrategyLastWriteWins, nil)
 	if err != nil {
 		t.Fatalf("replay: %v", err)
 	}
@@ -184,14 +235,14 @@ func TestConflictIsParkedAndResolvable(t *testing.T) {
 	sink := &capturingSink{}
 	now := time.Now().UTC()
 
-	if _, err := s.ApplyPush(ctx, "node-a",
+	if _, err := applyPush(ctx, s, "node-a",
 		[]models.Change{upsert("a1", "dn-3", 0, now, `{"qty":10}`)},
 		models.StrategyManual, sink); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 
 	// node-b edited the same record believing it was still new.
-	out, err := s.ApplyPush(ctx, "node-b",
+	out, err := applyPush(ctx, s, "node-b",
 		[]models.Change{upsert("b1", "dn-3", 0, now.Add(time.Minute), `{"qty":99}`)},
 		models.StrategyManual, sink)
 	if err != nil {
@@ -227,6 +278,19 @@ func TestConflictIsParkedAndResolvable(t *testing.T) {
 	if after.Revision != 2 {
 		t.Fatalf("keep_node should have written a new revision, got %d", after.Revision)
 	}
+	if resolved.Scope["site"] != "KAM-01" || resolved.SchemaVersion != 1 {
+		t.Fatalf("conflict lost the change's scope or version: %+v", resolved)
+	}
+	// The resolution's log entry keeps the scope, so the site still gets it.
+	registerNode(t, s, "node-c")
+	setScope(t, s, "node-c", "site", "KAM-01")
+	entries, err := s.Pull(ctx, 0, 100, "node-c")
+	if err != nil {
+		t.Fatalf("pull: %v", err)
+	}
+	if len(entries) != 2 || entries[1].Revision != 2 || string(entries[1].Payload) != `{"qty": 99}` {
+		t.Fatalf("pull after resolve = %+v, want the seed and the resolution", entries)
+	}
 
 	// Resolving twice must fail rather than write another revision.
 	if _, err := s.ResolveConflict(ctx, out[0].ConflictID, models.ResolveKeepNode, nil, "tester", sink); err == nil {
@@ -241,8 +305,8 @@ func TestResolveKeepServerLeavesRecordUnchanged(t *testing.T) {
 	registerNode(t, s, "node-b")
 	now := time.Now().UTC()
 
-	_, _ = s.ApplyPush(ctx, "node-a", []models.Change{upsert("a1", "dn-4", 0, now, `{"v":1}`)}, models.StrategyManual, nil)
-	out, _ := s.ApplyPush(ctx, "node-b", []models.Change{upsert("b1", "dn-4", 0, now, `{"v":2}`)}, models.StrategyManual, nil)
+	_, _ = applyPush(ctx, s, "node-a", []models.Change{upsert("a1", "dn-4", 0, now, `{"v":1}`)}, models.StrategyManual, nil)
+	out, _ := applyPush(ctx, s, "node-b", []models.Change{upsert("b1", "dn-4", 0, now, `{"v":2}`)}, models.StrategyManual, nil)
 
 	if _, err := s.ResolveConflict(ctx, out[0].ConflictID, models.ResolveKeepServer, nil, "tester", nil); err != nil {
 		t.Fatalf("resolve: %v", err)
@@ -261,7 +325,7 @@ func TestEventsAreEnqueuedTransactionally(t *testing.T) {
 	registerNode(t, s, "node-a")
 	sink := &capturingSink{}
 
-	if _, err := s.ApplyPush(ctx, "node-a",
+	if _, err := applyPush(ctx, s, "node-a",
 		[]models.Change{upsert("c1", "dn-5", 0, time.Now().UTC(), `{}`)},
 		models.StrategyLastWriteWins, sink); err != nil {
 		t.Fatalf("push: %v", err)
@@ -282,7 +346,7 @@ func TestSuspendedNodeCannotPush(t *testing.T) {
 	if _, err := s.SetNodeStatus(ctx, "node-a", models.NodeSuspended); err != nil {
 		t.Fatalf("suspend: %v", err)
 	}
-	_, err := s.ApplyPush(ctx, "node-a",
+	_, err := applyPush(ctx, s, "node-a",
 		[]models.Change{upsert("c1", "dn-6", 0, time.Now().UTC(), `{}`)},
 		models.StrategyLastWriteWins, nil)
 	if err == nil {
@@ -319,12 +383,13 @@ func TestDeleteMarksResourceDeleted(t *testing.T) {
 	registerNode(t, s, "node-a")
 	now := time.Now().UTC()
 
-	_, _ = s.ApplyPush(ctx, "node-a", []models.Change{upsert("c1", "dn-7", 0, now, `{"v":1}`)}, models.StrategyLastWriteWins, nil)
+	_, _ = applyPush(ctx, s, "node-a", []models.Change{upsert("c1", "dn-7", 0, now, `{"v":1}`)}, models.StrategyLastWriteWins, nil)
 	del := models.Change{
 		ChangeID: "c2", ResourceType: "delivery_note", ResourceID: "dn-7",
 		Op: models.OpDelete, BaseRevision: 1, UpdatedAt: now.Add(time.Minute),
+		Scope: map[string]string{"site": "KAM-01"}, // deletes must reach the site too
 	}
-	out, err := s.ApplyPush(ctx, "node-a", []models.Change{del}, models.StrategyLastWriteWins, nil)
+	out, err := applyPush(ctx, s, "node-a", []models.Change{del}, models.StrategyLastWriteWins, nil)
 	if err != nil {
 		t.Fatalf("delete push: %v", err)
 	}
@@ -343,8 +408,8 @@ func TestStatsReflectState(t *testing.T) {
 	registerNode(t, s, "node-a")
 	registerNode(t, s, "node-b")
 	now := time.Now().UTC()
-	_, _ = s.ApplyPush(ctx, "node-a", []models.Change{upsert("a1", "dn-8", 0, now, `{}`)}, models.StrategyManual, nil)
-	_, _ = s.ApplyPush(ctx, "node-b", []models.Change{upsert("b1", "dn-8", 0, now, `{}`)}, models.StrategyManual, nil)
+	_, _ = applyPush(ctx, s, "node-a", []models.Change{upsert("a1", "dn-8", 0, now, `{}`)}, models.StrategyManual, nil)
+	_, _ = applyPush(ctx, s, "node-b", []models.Change{upsert("b1", "dn-8", 0, now, `{}`)}, models.StrategyManual, nil)
 
 	st, err := s.Stats(ctx)
 	if err != nil {
@@ -362,7 +427,7 @@ func TestInvalidChangeIsRejectedNotFatal(t *testing.T) {
 	s := store.New(testPool(t))
 	registerNode(t, s, "node-a")
 	bad := models.Change{ChangeID: "", ResourceType: "", ResourceID: ""}
-	out, err := s.ApplyPush(ctx, "node-a", []models.Change{bad}, models.StrategyLastWriteWins, nil)
+	out, err := applyPush(ctx, s, "node-a", []models.Change{bad}, models.StrategyLastWriteWins, nil)
 	if err != nil {
 		t.Fatalf("invalid change should not fail the whole push: %v", err)
 	}

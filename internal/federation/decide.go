@@ -60,9 +60,13 @@ func (d Decision) Outcome() models.ChangeOutcome {
 // current is ignored. A change is conflict-free exactly when the node's
 // BaseRevision matches the revision the centre currently holds — that means the
 // node edited the latest version and nothing raced it.
+//
+// strategy is the resource type's policy (see Policies). An unrecognised
+// strategy parks the conflict for a human rather than guessing a winner; the
+// policy table is validated at boot, so this is a belt-and-braces default.
 func Decide(nodeID string, change models.Change, current models.Resource, exists bool, strategy models.Strategy) Decision {
 	if !strategy.Valid() {
-		strategy = models.StrategyLastWriteWins
+		strategy = models.StrategyManual
 	}
 
 	// First writer for this key. BaseRevision 0 is the honest claim ("I did not

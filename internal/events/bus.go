@@ -26,6 +26,8 @@ const (
 	TypeConflictResolved = "federation.conflict.resolved"
 	// TypeNodeRegistered announces a node joining or re-joining the federation.
 	TypeNodeRegistered = "federation.node.registered"
+	// TypeNodeSeqSet announces an operator setting a node's push sequence.
+	TypeNodeSeqSet = "federation.node.seq_set"
 )
 
 type outboxEnqueuer interface {

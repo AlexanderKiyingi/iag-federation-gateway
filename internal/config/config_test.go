@@ -3,19 +3,17 @@ package config
 import (
 	"strings"
 	"testing"
-
-	"github.com/iag/federation-gateway/internal/models"
+	"time"
 )
 
 func baseConfig() Config {
 	return Config{
-		DatabaseURL:      "postgres://localhost/db",
-		Audience:         "iag.federation-gateway",
-		JWKSURL:          "http://localhost:3001/.well-known/jwks.json",
-		ConflictStrategy: models.StrategyLastWriteWins,
-		MaxPushBatch:     200,
-		MaxPullBatch:     500,
-		CORSOrigin:       "https://example.com",
+		DatabaseURL:  "postgres://localhost/db",
+		Audience:     "iag.federation-gateway",
+		JWKSURL:      "http://localhost:3001/.well-known/jwks.json",
+		MaxPushBatch: 200,
+		MaxPullBatch: 500,
+		CORSOrigin:   "https://example.com",
 	}
 }
 
@@ -25,18 +23,13 @@ func TestValidate_acceptsSaneConfig(t *testing.T) {
 	}
 }
 
-// A typo in CONFLICT_STRATEGY must stop the boot. Silently falling back to a
-// different merge policy would corrupt data in a way nobody would notice until
-// records had already diverged.
-func TestValidate_rejectsUnknownStrategy(t *testing.T) {
-	c := baseConfig()
-	c.ConflictStrategy = models.Strategy("lastwritewins")
-	err := c.Validate()
-	if err == nil {
-		t.Fatal("expected an invalid strategy to be rejected")
-	}
-	if !strings.Contains(err.Error(), "CONFLICT_STRATEGY") {
-		t.Errorf("error should name the offending variable, got: %v", err)
+// CONFLICT_STRATEGY was replaced by the per-resource-type policy table. A
+// value left on a host must not stop the boot; main logs that it is ignored.
+func TestLoad_ignoresRetiredConflictStrategy(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://x/y")
+	t.Setenv("CONFLICT_STRATEGY", "whatever")
+	if _, err := Load(); err != nil {
+		t.Fatalf("a leftover CONFLICT_STRATEGY must not fail the boot: %v", err)
 	}
 }
 
@@ -103,5 +96,30 @@ func TestListenAddrNormalisation(t *testing.T) {
 	t.Setenv("PORT", "4021")
 	if got := ListenAddr(); got != ":4021" {
 		t.Fatalf("ListenAddr() = %q, want :4021", got)
+	}
+}
+
+func TestValidate_applierTimeoutBounds(t *testing.T) {
+	for _, tc := range []struct {
+		seconds int
+		ok      bool
+	}{{0, true}, {15, true}, {20, true}, {21, false}, {-1, false}} {
+		c := baseConfig()
+		c.ApplierTimeout = time.Duration(tc.seconds) * time.Second
+		if err := c.Validate(); (err == nil) != tc.ok {
+			t.Errorf("%d s: err = %v, want ok=%v", tc.seconds, err, tc.ok)
+		}
+	}
+}
+
+func TestLoad_applierTimeout(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/db")
+	t.Setenv("APPLIER_TIMEOUT_SECONDS", "")
+	if c, err := Load(); err != nil || c.ApplierTimeout != 15*time.Second {
+		t.Fatalf("default: %v %v", c.ApplierTimeout, err)
+	}
+	t.Setenv("APPLIER_TIMEOUT_SECONDS", "0")
+	if _, err := Load(); err == nil {
+		t.Fatal("APPLIER_TIMEOUT_SECONDS=0 should be refused")
 	}
 }

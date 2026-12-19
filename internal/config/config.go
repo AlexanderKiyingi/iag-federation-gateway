@@ -13,7 +13,6 @@ import (
 
 	"github.com/alvor-technologies/iag-platform-go/corsenv"
 	"github.com/alvor-technologies/iag-platform-go/runtimeenv"
-	"github.com/iag/federation-gateway/internal/models"
 )
 
 type Config struct {
@@ -35,9 +34,6 @@ type Config struct {
 	CORSOrigin  string
 	AutoMigrate bool
 
-	// ConflictStrategy is the default automatic resolution policy.
-	ConflictStrategy models.Strategy
-
 	// MaxPushBatch caps how many changes one push may carry. A push is applied
 	// in a single transaction, so an unbounded batch would hold row locks for
 	// as long as it takes to process — starving other nodes.
@@ -50,6 +46,9 @@ type Config struct {
 
 	ReadTimeout  time.Duration
 	WriteTimeout time.Duration
+
+	// ApplierTimeout bounds one call to an owning service (APPLIER_TIMEOUT_SECONDS).
+	ApplierTimeout time.Duration
 }
 
 func Load() (Config, error) {
@@ -73,9 +72,6 @@ func Load() (Config, error) {
 		CORSOrigin:  corsenv.Allowlist(corsenv.DefaultDevOrigins),
 		AutoMigrate: envOr("AUTO_MIGRATE", "true") != "false",
 
-		ConflictStrategy: models.Strategy(strings.ToLower(strings.TrimSpace(
-			envOr("CONFLICT_STRATEGY", string(models.StrategyLastWriteWins))))),
-
 		MaxPushBatch: intOr("MAX_PUSH_BATCH", 200),
 		MaxPullBatch: intOr("MAX_PULL_BATCH", 500),
 
@@ -84,6 +80,8 @@ func Load() (Config, error) {
 
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 30 * time.Second,
+
+		ApplierTimeout: applierTimeout(),
 	}
 	return cfg, cfg.Validate()
 }
@@ -98,16 +96,16 @@ func (c Config) Validate() error {
 	if c.JWKSURL == "" {
 		return fmt.Errorf("JWKS_URL is required")
 	}
-	// A bad strategy string must fail at boot, not silently degrade to a
-	// different merge policy — that would corrupt data quietly.
-	if !c.ConflictStrategy.Valid() {
-		return fmt.Errorf("CONFLICT_STRATEGY %q is invalid (last_write_wins|server_wins|node_wins|manual)", c.ConflictStrategy)
-	}
 	if c.MaxPushBatch <= 0 {
 		return fmt.Errorf("MAX_PUSH_BATCH must be positive")
 	}
 	if c.MaxPullBatch <= 0 {
 		return fmt.Errorf("MAX_PULL_BATCH must be positive")
+	}
+	// A push spends at most 20 s settling changes inside the 30 s write
+	// timeout; one service call must fit well inside that.
+	if c.ApplierTimeout < 0 || c.ApplierTimeout > 20*time.Second {
+		return fmt.Errorf("APPLIER_TIMEOUT_SECONDS must be between 1 and 20")
 	}
 	if c.IsProduction() {
 		if c.HasWildcardCORS() {
@@ -174,4 +172,14 @@ func intOr(key string, fallback int) int {
 		}
 	}
 	return fallback
+}
+
+// applierTimeout reads APPLIER_TIMEOUT_SECONDS (default 15). A value that is
+// not a positive number is returned as -1 so Validate refuses it.
+func applierTimeout() time.Duration {
+	n := intOr("APPLIER_TIMEOUT_SECONDS", 15)
+	if n <= 0 {
+		return -1
+	}
+	return time.Duration(n) * time.Second
 }
