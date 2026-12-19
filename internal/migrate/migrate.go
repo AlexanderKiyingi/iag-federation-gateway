@@ -1,5 +1,11 @@
 // Package migrate applies embedded SQL migrations idempotently, tracking
-// applied versions and their checksums in schema_migrations.
+// applied versions and their checksums in federation.schema_migrations.
+//
+// Everything is pinned to the service's own schema (db.Schema): the schema is
+// created first, the ledger is schema-qualified, and each migration runs with
+// a transaction-local search_path. The shared database's public schema holds
+// other services' schema_migrations, with other columns and versions; reading
+// that one is what made every production boot with AUTO_MIGRATE fail.
 package migrate
 
 import (
@@ -14,10 +20,12 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/iag/federation-gateway/internal/db"
 )
 
 const schemaMigrationsDDL = `
-CREATE TABLE IF NOT EXISTS schema_migrations (
+CREATE TABLE IF NOT EXISTS federation.schema_migrations (
     version    TEXT PRIMARY KEY,
     checksum   TEXT NOT NULL,
     applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -30,6 +38,9 @@ type Migration struct {
 }
 
 func Up(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS) ([]string, error) {
+	if _, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS `+db.Schema); err != nil {
+		return nil, fmt.Errorf("create schema %s: %w", db.Schema, err)
+	}
 	if _, err := pool.Exec(ctx, schemaMigrationsDDL); err != nil {
 		return nil, fmt.Errorf("create schema_migrations: %w", err)
 	}
@@ -90,7 +101,7 @@ type appliedRow struct {
 }
 
 func loadApplied(ctx context.Context, pool *pgxpool.Pool) (map[string]appliedRow, error) {
-	rows, err := pool.Query(ctx, `SELECT version, checksum FROM schema_migrations`)
+	rows, err := pool.Query(ctx, `SELECT version, checksum FROM federation.schema_migrations`)
 	if err != nil {
 		return nil, err
 	}
@@ -112,11 +123,16 @@ func apply(ctx context.Context, pool *pgxpool.Pool, m Migration) error {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	// Whatever the connection's search_path, the migration's unqualified
+	// names resolve to the service's schema.
+	if _, err := tx.Exec(ctx, `SET LOCAL search_path TO `+db.SearchPath); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, m.Body); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO schema_migrations (version, checksum) VALUES ($1, $2)`,
+		`INSERT INTO federation.schema_migrations (version, checksum) VALUES ($1, $2)`,
 		m.Version, m.Checksum); err != nil {
 		if strings.Contains(err.Error(), "23505") {
 			return errors.New("concurrent migration")

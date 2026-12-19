@@ -11,6 +11,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	fgpool "github.com/iag/federation-gateway/internal/db"
+
 	fgdb "github.com/iag/federation-gateway/db"
 	"github.com/iag/federation-gateway/internal/federation"
 	"github.com/iag/federation-gateway/internal/migrate"
@@ -32,7 +34,11 @@ func testPool(t *testing.T) *pgxpool.Pool {
 		t.Skip("TEST_DATABASE_URL not set — skipping database integration tests")
 	}
 	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, url)
+	cfg, err := fgpool.PoolConfig(url)
+	if err != nil {
+		t.Fatalf("pool config: %v", err)
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
@@ -555,5 +561,52 @@ func TestListNodesReturnsOwner(t *testing.T) {
 	}
 	if len(nodes) != 1 || nodes[0].OwnerPrincipal != "client:node-a" {
 		t.Fatalf("nodes = %+v", nodes)
+	}
+}
+
+// TestMigrateIgnoresSharedPublicLedger reproduces production: the shared
+// database's public schema already has another service's schema_migrations,
+// with other columns and rows. The gateway's migrations must ignore it and
+// build everything in the federation schema.
+func TestMigrateIgnoresSharedPublicLedger(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DROP TABLE IF EXISTS public.schema_migrations`)
+	})
+	for _, q := range []string{
+		`DROP SCHEMA federation CASCADE`,
+		`DROP TABLE IF EXISTS public.schema_migrations`,
+		`CREATE TABLE public.schema_migrations (version BIGINT PRIMARY KEY, dirty BOOLEAN NOT NULL)`,
+		`INSERT INTO public.schema_migrations VALUES (1, false), (20240101, false)`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	applied, err := migrate.Up(ctx, pool, fgdb.Migrations())
+	if err != nil {
+		t.Fatalf("migrate with a foreign public.schema_migrations: %v", err)
+	}
+	if len(applied) == 0 {
+		t.Fatal("expected migrations to apply into a fresh federation schema")
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM information_schema.tables
+		WHERE table_schema = 'federation' AND table_name IN ('federation_nodes', 'federation_log', 'schema_migrations')`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 3 {
+		t.Fatalf("federation schema has %d of the 3 expected tables", n)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM information_schema.tables
+		WHERE table_schema = 'public' AND table_name LIKE 'federation_%'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("%d federation tables leaked into public", n)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM public.schema_migrations`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("public ledger touched: n=%d err=%v", n, err)
 	}
 }
