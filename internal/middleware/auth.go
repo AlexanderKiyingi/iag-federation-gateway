@@ -13,7 +13,10 @@ import (
 	"github.com/iag/federation-gateway/internal/platformauth"
 )
 
-const claimsKey = "iag.claims"
+const (
+	claimsKey     = "iag.claims"
+	nodeClaimsKey = "iag.node_claims"
+)
 
 type PlatformAuth struct {
 	verifier *platformauth.Verifier
@@ -49,12 +52,13 @@ func (m *PlatformAuth) AttachPrincipal() gin.HandlerFunc {
 			apierr.Unauthorized(c, "missing bearer token")
 			return
 		}
-		claims, err := m.verifier.Verify(strings.TrimPrefix(header, "Bearer "))
+		claims, node, err := m.verifier.VerifyWithNode(strings.TrimPrefix(header, "Bearer "))
 		if err != nil {
 			apierr.Unauthorized(c, "invalid or expired token")
 			return
 		}
 		SetClaims(c, claims)
+		SetNodeClaims(c, node)
 		c.Next()
 	}
 }
@@ -120,4 +124,21 @@ func PrincipalID(c *gin.Context) string {
 // without minting a signed token.
 func SetClaims(c *gin.Context, claims *platformauth.Claims) {
 	c.Set(claimsKey, claims)
+}
+
+// SetNodeClaims stores the token's site-node claims (node_id, site). Like
+// SetClaims it is exported for handler tests.
+func SetNodeClaims(c *gin.Context, nc platformauth.NodeClaims) {
+	c.Set(nodeClaimsKey, nc)
+}
+
+// NodeClaims returns the token's site-node claims; zero for admins and
+// ordinary service clients.
+func NodeClaims(c *gin.Context) platformauth.NodeClaims {
+	v, ok := c.Get(nodeClaimsKey)
+	if !ok {
+		return platformauth.NodeClaims{}
+	}
+	nc, _ := v.(platformauth.NodeClaims)
+	return nc
 }

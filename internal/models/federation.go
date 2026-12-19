@@ -49,6 +49,9 @@ type Node struct {
 	LastPushSeq int64 `json:"lastPushSeq"`
 	// SeqSetBy and SeqSetAt record the operator who last set LastPushSeq by
 	// hand (PUT /v1/nodes/:nodeId/seq), and when.
+	// Site is the site claim in the node's token at its last registration
+	// (empty if its token carries none).
+	Site         string     `json:"site,omitempty"`
 	SeqSetBy     string     `json:"seqSetBy,omitempty"`
 	SeqSetAt     *time.Time `json:"seqSetAt,omitempty"`
 	RegisteredAt time.Time  `json:"registeredAt"`
@@ -162,7 +165,17 @@ func (c *Change) Normalize() {
 type ScopeTag struct {
 	Key   string `json:"key"`
 	Value string `json:"value"`
+	// Source is where the row came from: ScopeSourceAdmin (the operator scope
+	// PUT) or ScopeSourceClaim (the site claim in the node's token). Read-only:
+	// ignored on input.
+	Source string `json:"source,omitempty"`
 }
+
+// Scope row sources.
+const (
+	ScopeSourceAdmin = "admin"
+	ScopeSourceClaim = "claim"
+)
 
 // ScopeWildcard as a node scope value matches any value of its key.
 const ScopeWildcard = "*"
