@@ -19,11 +19,13 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	fgdb "github.com/iag/federation-gateway/db"
+	"github.com/iag/federation-gateway/internal/applier"
 	"github.com/iag/federation-gateway/internal/config"
 	"github.com/iag/federation-gateway/internal/db"
 	"github.com/iag/federation-gateway/internal/events"
 	"github.com/iag/federation-gateway/internal/federation"
 	"github.com/iag/federation-gateway/internal/handlers"
+	"github.com/iag/federation-gateway/internal/livepull"
 	"github.com/iag/federation-gateway/internal/middleware"
 	"github.com/iag/federation-gateway/internal/migrate"
 	"github.com/iag/federation-gateway/internal/models"
@@ -89,6 +91,30 @@ func main() {
 	}
 	st := store.New(pool)
 
+	// --- appliers ---
+	// Resource types whose policy declares an applier are sent to their owning
+	// service as the user who made the change, with the gateway's own service
+	// token. None are declared yet; a declared one whose base URL variable is
+	// unset stops the boot rather than quietly keeping its changes here.
+	appliers, err := applier.Build(federation.DefaultPolicies.ApplierSpecs(), os.Getenv,
+		func(audience string) (applier.RequestAuthorizer, error) {
+			if cfg.ServiceClientSecret == "" {
+				return nil, errors.New("SERVICE_CLIENT_SECRET is required to call owning services")
+			}
+			return platformserviceauth.NewClient(platformserviceauth.Options{
+				TokenURL:     cfg.AuthTokenURL,
+				ClientID:     cfg.ServiceClientID,
+				ClientSecret: cfg.ServiceClientSecret,
+				Audience:     audience,
+			}), nil
+		}, cfg.ApplierTimeout)
+	if err != nil {
+		slog.Error("appliers", "err", err)
+		os.Exit(1)
+	}
+	st.Appliers = appliers
+	slog.Info("appliers configured", "count", len(appliers))
+
 	// --- inbound auth ---
 	verifier := platformauth.NewVerifier(cfg.JWKSURL, cfg.JWTIssuer, cfg.Audience)
 	// A JWKS failure must neither crash-loop the container nor hold up the
@@ -118,11 +144,23 @@ func main() {
 		slog.Info("event bus enabled", "brokers", cfg.KafkaBrokers, "outbox", true)
 	}
 
+	// --- live pull ---
+	// One dedicated LISTEN connection per process wakes every held pull when
+	// the federation log grows. Its context ends before the HTTP server shuts
+	// down, so held pulls answer at once instead of holding shutdown open.
+	liveCtx, stopLive := context.WithCancel(ctx)
+	defer stopLive()
+	live := livepull.New(livepull.ConnectWith(pool.Config().ConnConfig))
+	go live.Run(liveCtx)
+
 	// --- HTTP ---
-	api := &handlers.API{Cfg: cfg, Store: st, Events: eventBus, Outbox: outboxStore}
+	api := &handlers.API{Cfg: cfg, Store: st, Events: eventBus, Outbox: outboxStore, Live: live}
 	platformAuth := middleware.NewPlatformAuth(verifier)
 	engine := router.New(router.Options{Cfg: cfg, API: api, PlatformAuth: platformAuth})
 
+	// ReadTimeout and WriteTimeout are the 30 s every route gets. A pull held
+	// open with wait=N lifts its own connection's deadlines to N+30 s through
+	// http.ResponseController (handlers.API.Pull); nothing else can.
 	srv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           engine,
@@ -157,6 +195,7 @@ func main() {
 
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancelShutdown()
+	stopLive()
 	_ = srv.Shutdown(shutdownCtx)
 	cancelApp()
 	slog.Info("graceful shutdown complete")

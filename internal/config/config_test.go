@@ -3,6 +3,7 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func baseConfig() Config {
@@ -95,5 +96,30 @@ func TestListenAddrNormalisation(t *testing.T) {
 	t.Setenv("PORT", "4021")
 	if got := ListenAddr(); got != ":4021" {
 		t.Fatalf("ListenAddr() = %q, want :4021", got)
+	}
+}
+
+func TestValidate_applierTimeoutBounds(t *testing.T) {
+	for _, tc := range []struct {
+		seconds int
+		ok      bool
+	}{{0, true}, {15, true}, {20, true}, {21, false}, {-1, false}} {
+		c := baseConfig()
+		c.ApplierTimeout = time.Duration(tc.seconds) * time.Second
+		if err := c.Validate(); (err == nil) != tc.ok {
+			t.Errorf("%d s: err = %v, want ok=%v", tc.seconds, err, tc.ok)
+		}
+	}
+}
+
+func TestLoad_applierTimeout(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/db")
+	t.Setenv("APPLIER_TIMEOUT_SECONDS", "")
+	if c, err := Load(); err != nil || c.ApplierTimeout != 15*time.Second {
+		t.Fatalf("default: %v %v", c.ApplierTimeout, err)
+	}
+	t.Setenv("APPLIER_TIMEOUT_SECONDS", "0")
+	if _, err := Load(); err == nil {
+		t.Fatal("APPLIER_TIMEOUT_SECONDS=0 should be refused")
 	}
 }

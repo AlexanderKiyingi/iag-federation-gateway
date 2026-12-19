@@ -8,9 +8,13 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -18,8 +22,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/iag/federation-gateway/internal/applier"
 	"github.com/iag/federation-gateway/internal/events"
 	"github.com/iag/federation-gateway/internal/federation"
+	"github.com/iag/federation-gateway/internal/livepull"
 	"github.com/iag/federation-gateway/internal/models"
 )
 
@@ -49,7 +55,22 @@ var ErrNodeUnbound = errors.New("node is not bound to a principal; register it f
 // Store is the Postgres-backed federation store.
 type Store struct {
 	pool *pgxpool.Pool
+
+	// Appliers sends changes of the types it lists to their owning services.
+	// A type without one is kept in the central store only.
+	Appliers applier.Registry
+	// PushBudget bounds how long one push may spend settling changes (each
+	// may call an owning service). Changes not reached in time get
+	// retry_later. Zero means DefaultPushBudget.
+	PushBudget time.Duration
 }
+
+// DefaultPushBudget leaves room inside the server's 30 s write timeout.
+const DefaultPushBudget = 20 * time.Second
+
+// ErrServiceUnavailable is returned by ResolveConflict when the owning
+// service could not take the change now; the conflict stays pending.
+var ErrServiceUnavailable = errors.New("owning service unavailable; try again")
 
 func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 
@@ -75,25 +96,51 @@ func (s *Store) RegisterNode(ctx context.Context, n models.Node) (models.Node, e
 	if n.OwnerPrincipal == "" {
 		return models.Node{}, errors.New("register node: owner principal is required")
 	}
-	row := s.pool.QueryRow(ctx, `
-		INSERT INTO federation_nodes (node_id, name, kind, owner_principal, last_seen_at)
-		VALUES ($1, $2, $3, $4, NOW())
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return models.Node{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	row := tx.QueryRow(ctx, `
+		INSERT INTO federation_nodes (node_id, name, kind, owner_principal, site, last_seen_at)
+		VALUES ($1, $2, $3, $4, $5, NOW())
 		ON CONFLICT (node_id) DO UPDATE
 		SET name            = COALESCE(NULLIF(EXCLUDED.name, ''), federation_nodes.name),
 		    kind            = COALESCE(NULLIF(EXCLUDED.kind, 'unknown'), federation_nodes.kind),
 		    owner_principal = EXCLUDED.owner_principal,
+		    site            = COALESCE(NULLIF(EXCLUDED.site, ''), federation_nodes.site),
 		    last_seen_at    = NOW(),
 		    updated_at      = NOW()
 		WHERE federation_nodes.owner_principal IN ('', EXCLUDED.owner_principal)
 		RETURNING `+nodeColumns,
-		n.NodeID, n.Name, defaultKind(n.Kind), n.OwnerPrincipal)
+		n.NodeID, n.Name, defaultKind(n.Kind), n.OwnerPrincipal, n.Site)
 	node, err := scanNode(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// The row exists (otherwise the INSERT would have returned it) but the
 		// WHERE clause refused the update: someone else owns this node.
 		return models.Node{}, ErrNodeOwnedByOther
 	}
-	return node, err
+	if err != nil {
+		return models.Node{}, err
+	}
+	// A site claim becomes the node's claim scope row, replacing any earlier
+	// one (the node moved). Admin rows are left alone.
+	if n.Site != "" {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM federation_node_scope WHERE node_id = $1 AND source = 'claim'`, n.NodeID); err != nil {
+			return models.Node{}, err
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO federation_node_scope (node_id, scope_key, scope_value, source)
+			VALUES ($1, 'site', $2, 'claim')
+			ON CONFLICT (node_id, scope_key, scope_value) DO NOTHING`, n.NodeID, n.Site); err != nil {
+			return models.Node{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return models.Node{}, err
+	}
+	return node, nil
 }
 
 // CheckOwner reports whether principal may sync as node n: nil when n is bound
@@ -256,6 +303,7 @@ func NormalizeScopeTags(tags []models.ScopeTag) ([]models.ScopeTag, error) {
 	out := make([]models.ScopeTag, 0, len(tags))
 	for _, t := range tags {
 		t.Key = strings.ToLower(strings.TrimSpace(t.Key))
+		t.Source = ""
 		t.Value = strings.TrimSpace(t.Value)
 		if t.Key == "" || t.Value == "" {
 			return nil, ErrInvalidScope
@@ -275,8 +323,10 @@ func NormalizeScopeTags(tags []models.ScopeTag) ([]models.ScopeTag, error) {
 	return out, nil
 }
 
-// SetNodeScope replaces a node's scope rows with tags, in one transaction.
-// An empty list clears the scope, after which the node pulls nothing.
+// SetNodeScope replaces a node's admin scope rows with tags, in one
+// transaction. An empty list clears them, after which the node pulls only
+// what its token's site claim (if any) gives it. The claim row written at
+// registration is kept; naming the same row here makes it an admin row.
 func (s *Store) SetNodeScope(ctx context.Context, nodeID string, tags []models.ScopeTag) ([]models.ScopeTag, error) {
 	tags, err := NormalizeScopeTags(tags)
 	if err != nil {
@@ -296,26 +346,28 @@ func (s *Store) SetNodeScope(ctx context.Context, nodeID string, tags []models.S
 	if err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM federation_node_scope WHERE node_id = $1`, nodeID); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM federation_node_scope WHERE node_id = $1 AND source = 'admin'`, nodeID); err != nil {
 		return nil, err
 	}
 	for _, t := range tags {
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO federation_node_scope (node_id, scope_key, scope_value)
-			VALUES ($1, $2, $3)`, nodeID, t.Key, t.Value); err != nil {
+			INSERT INTO federation_node_scope (node_id, scope_key, scope_value, source)
+			VALUES ($1, $2, $3, 'admin')
+			ON CONFLICT (node_id, scope_key, scope_value) DO UPDATE SET source = 'admin'`,
+			nodeID, t.Key, t.Value); err != nil {
 			return nil, err
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return tags, nil
+	return s.ListNodeScope(ctx, nodeID)
 }
 
 // ListNodeScope returns a node's scope rows, ErrNotFound for an unknown node.
 func (s *Store) ListNodeScope(ctx context.Context, nodeID string) ([]models.ScopeTag, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT s.scope_key, s.scope_value
+		SELECT s.scope_key, s.scope_value, s.source
 		FROM federation_nodes n
 		LEFT JOIN federation_node_scope s ON s.node_id = n.node_id
 		WHERE n.node_id = $1
@@ -328,12 +380,12 @@ func (s *Store) ListNodeScope(ctx context.Context, nodeID string) ([]models.Scop
 	out := []models.ScopeTag{}
 	for rows.Next() {
 		found = true
-		var k, v *string
-		if err := rows.Scan(&k, &v); err != nil {
+		var k, v, src *string
+		if err := rows.Scan(&k, &v, &src); err != nil {
 			return nil, err
 		}
 		if k != nil && v != nil {
-			out = append(out, models.ScopeTag{Key: *k, Value: *v})
+			out = append(out, models.ScopeTag{Key: *k, Value: *v, Source: *src})
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -350,13 +402,13 @@ type rowScanner interface {
 }
 
 // nodeColumns is the column list scanNode expects, in order.
-const nodeColumns = `id, node_id, name, kind, status, owner_principal, last_seen_at, last_cursor, last_push_seq, COALESCE(seq_set_by, ''), seq_set_at, registered_at, updated_at`
+const nodeColumns = `id, node_id, name, kind, status, owner_principal, last_seen_at, last_cursor, last_push_seq, COALESCE(seq_set_by, ''), seq_set_at, registered_at, updated_at, site`
 
 func scanNode(r rowScanner) (models.Node, error) {
 	var n models.Node
 	var status string
 	err := r.Scan(&n.ID, &n.NodeID, &n.Name, &n.Kind, &status, &n.OwnerPrincipal,
-		&n.LastSeenAt, &n.LastCursor, &n.LastPushSeq, &n.SeqSetBy, &n.SeqSetAt, &n.RegisteredAt, &n.UpdatedAt)
+		&n.LastSeenAt, &n.LastCursor, &n.LastPushSeq, &n.SeqSetBy, &n.SeqSetAt, &n.RegisteredAt, &n.UpdatedAt, &n.Site)
 	n.Status = models.NodeStatus(status)
 	return n, err
 }
@@ -421,10 +473,28 @@ func (s *Store) ApplyPush(
 	}
 	sort.SliceStable(order, func(a, b int) bool { return changes[order[a]].Seq < changes[order[b]].Seq })
 
+	budget := s.PushBudget
+	if budget <= 0 {
+		budget = DefaultPushBudget
+	}
+	deadline := time.Now().Add(budget)
+
 	results := make([]models.PushResult, len(changes))
-	for _, i := range order {
+	for n, i := range order {
 		ch := changes[i]
 		ch.Normalize()
+		ch.NodeID = nodeID
+		// The first change is always attempted, so a slow service cannot stop
+		// a node from making progress one change at a time.
+		if n > 0 && time.Now().After(deadline) {
+			// Not looked at, so not recorded and its seq not used: the node
+			// resends it (and the changes after it) in its next push.
+			results[i] = models.PushResult{
+				ChangeID: ch.ChangeID, Outcome: models.OutcomeRetryLater, Seq: ch.Seq,
+				Reason: "the push ran out of time before this change was reached; resend it",
+			}
+			continue
+		}
 		res, err := s.applyOne(ctx, nodeID, ch, policies, events)
 		if err != nil {
 			return nil, err
@@ -521,6 +591,37 @@ func (s *Store) applyOne(
 	}
 	ch = admit.Change
 
+	// A change that depends on an earlier one waits for it, and falls with it.
+	if ch.ParentChangeID != "" && ch.ParentChangeID != ch.ChangeID {
+		state, err := parentState(ctx, tx, nodeID, ch.ParentChangeID)
+		if err != nil {
+			return models.PushResult{}, err
+		}
+		switch state {
+		case parentRejected:
+			return s.settle(ctx, tx, nodeID, ch.Seq, models.PushResult{
+				ChangeID: ch.ChangeID, Outcome: models.OutcomeRejected, Seq: ch.Seq,
+				Reason: models.ReasonParentRejected,
+			})
+		case parentUnsettled:
+			return models.PushResult{
+				ChangeID: ch.ChangeID, Outcome: models.OutcomeHeldForParent,
+				Seq: ch.Seq, ExpectedSeq: lastSeq + 1,
+				Reason: fmt.Sprintf("parent change %s is not settled yet (not received, or parked as a conflict); held, resend this one after it settles", ch.ParentChangeID),
+			}, nil
+		}
+	}
+
+	ap, hasApplier := s.Appliers.For(ch.ResourceType)
+	service := serviceName(admit.Policy, ch.ResourceType)
+	if hasApplier {
+		if reason := applierPrecheck(ch, service); reason != "" {
+			return s.settle(ctx, tx, nodeID, ch.Seq, models.PushResult{
+				ChangeID: ch.ChangeID, Outcome: models.OutcomeRejected, Reason: reason, Seq: ch.Seq,
+			})
+		}
+	}
+
 	// Lock the resource row so two nodes pushing the same key serialise.
 	current, exists, err := lockResource(ctx, tx, ch.ResourceType, ch.ResourceID)
 	if err != nil {
@@ -535,11 +636,40 @@ func (s *Store) applyOne(
 
 	switch decision.Verdict {
 	case federation.Apply:
-		rev, cursor, err := applyChange(ctx, tx, nodeID, ch, current, exists)
+		// The change counts as applied only once its owning service has
+		// taken it. The call runs with this node's row (and the record's)
+		// locked, so the node's changes reach the service in seq order.
+		var applied *models.Applied
+		if hasApplier {
+			res, err := ap.Apply(ctx, ch)
+			if rej, ok := applier.AsRejection(err); ok {
+				msg := rej.Message
+				if msg == "" {
+					msg = fmt.Sprintf("the %s service refused the change (HTTP %d)", service, rej.Status)
+				}
+				return s.settle(ctx, tx, nodeID, ch.Seq, models.PushResult{
+					ChangeID: ch.ChangeID, Outcome: models.OutcomeRejected, Seq: ch.Seq,
+					Reason: msg, ErrorCode: rej.Code, SchemaVersion: ch.SchemaVersion,
+				})
+			}
+			if err != nil {
+				// Nothing is recorded (the deferred rollback drops the
+				// transaction) and the seq is not used: the node resends it.
+				slog.Warn("applier failed; change held for retry",
+					"nodeId", nodeID, "changeId", ch.ChangeID, "resourceType", ch.ResourceType, "err", err)
+				return models.PushResult{
+					ChangeID: ch.ChangeID, Outcome: models.OutcomeRetryLater,
+					Seq: ch.Seq, ExpectedSeq: lastSeq + 1,
+					Reason: retryReason(service, err),
+				}, nil
+			}
+			applied = &models.Applied{By: service, ServerID: res.ServerID, Number: res.Number, Data: res.Data}
+		}
+		rev, cursor, err := applyChange(ctx, tx, nodeID, ch, current, exists, applied)
 		if err != nil {
 			return models.PushResult{}, err
 		}
-		result.Revision, result.Cursor = rev, cursor
+		result.Revision, result.Cursor, result.Applied = rev, cursor, applied
 		if events != nil {
 			_ = events.EnqueueTx(ctx, tx, EventChangeApplied, ch.ResourceType+"/"+ch.ResourceID, map[string]any{
 				"resourceType": ch.ResourceType,
@@ -594,6 +724,73 @@ func (s *Store) settle(ctx context.Context, tx pgx.Tx, nodeID string, seq int64,
 	return result, nil
 }
 
+// parent states for a change's parentChangeId.
+const (
+	parentSettled = iota
+	parentRejected
+	parentUnsettled
+)
+
+// parentState looks up a node's earlier change. Rejected (or a parked
+// conflict resolved keep_server) fails the child; not received yet, or still
+// parked, holds it; anything else lets it through.
+func parentState(ctx context.Context, tx pgx.Tx, nodeID, parentID string) (int, error) {
+	var outcome, state, resolution string
+	err := tx.QueryRow(ctx, `
+		SELECT c.outcome, COALESCE(f.state, ''), COALESCE(f.resolution, '')
+		FROM federation_changes c
+		LEFT JOIN federation_conflicts f ON f.id = c.conflict_id
+		WHERE c.node_id = $1 AND c.change_id = $2`, nodeID, parentID).Scan(&outcome, &state, &resolution)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return parentUnsettled, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	switch models.ChangeOutcome(outcome) {
+	case models.OutcomeRejected:
+		return parentRejected, nil
+	case models.OutcomeConflictPending:
+		switch {
+		case state != string(models.ConflictResolved):
+			return parentUnsettled, nil
+		case resolution == string(models.ResolveKeepServer):
+			return parentRejected, nil
+		}
+	}
+	return parentSettled, nil
+}
+
+// serviceName names the owning service in reasons: the policy's applier
+// service, else the resource type.
+func serviceName(pol federation.Policy, resourceType string) string {
+	if pol.Applier != nil && pol.Applier.Service != "" {
+		return pol.Applier.Service
+	}
+	return resourceType
+}
+
+// applierPrecheck refuses what an owning service cannot be asked to do.
+func applierPrecheck(ch models.Change, service string) string {
+	switch {
+	case ch.Op == models.OpDelete:
+		return fmt.Sprintf("%s records are not deleted from a site; make the change in the %s app", ch.ResourceType, service)
+	case ch.UserID == "":
+		return fmt.Sprintf("userId is required for %s: the %s service records who made the change", ch.ResourceType, service)
+	}
+	return ""
+}
+
+// retryReason explains a retryable failure without passing on internals
+// (URLs, raw errors).
+func retryReason(service string, err error) string {
+	var r *applier.Retryable
+	if errors.As(err, &r) && r.Status != 0 {
+		return fmt.Sprintf("the %s service could not take this change now (HTTP %d); it was not applied, resend it", service, r.Status)
+	}
+	return fmt.Sprintf("the %s service could not be reached; the change was not applied, resend it", service)
+}
+
 // scopeJSON encodes scope tags for a jsonb column; no tags is '{}', never null.
 func scopeJSON(scope map[string]string) ([]byte, error) {
 	if len(scope) == 0 {
@@ -612,11 +809,17 @@ func schemaVersionOrOne(v int) int {
 
 func priorOutcome(ctx context.Context, tx pgx.Tx, nodeID, changeID string) (models.PushResult, bool, error) {
 	row := tx.QueryRow(ctx, `
-		SELECT outcome, COALESCE(revision, 0), COALESCE(cursor, 0), COALESCE(conflict_id::text, '')
-		FROM federation_changes WHERE node_id = $1 AND change_id = $2`, nodeID, changeID)
+		SELECT c.outcome, COALESCE(c.revision, 0), COALESCE(c.cursor, 0), COALESCE(c.conflict_id::text, ''),
+		       COALESCE(c.reason, ''), COALESCE(c.error_code, ''),
+		       l.applied_by, l.server_id, l.official_number, l.applied_data
+		FROM federation_changes c
+		LEFT JOIN federation_log l ON l.cursor = c.cursor
+		WHERE c.node_id = $1 AND c.change_id = $2`, nodeID, changeID)
 	var r models.PushResult
-	var outcome string
-	err := row.Scan(&outcome, &r.Revision, &r.Cursor, &r.ConflictID)
+	var outcome, reason string
+	var by, sid, num *string
+	var data []byte
+	err := row.Scan(&outcome, &r.Revision, &r.Cursor, &r.ConflictID, &reason, &r.ErrorCode, &by, &sid, &num, &data)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return models.PushResult{}, false, nil
 	}
@@ -625,6 +828,12 @@ func priorOutcome(ctx context.Context, tx pgx.Tx, nodeID, changeID string) (mode
 	}
 	r.ChangeID = changeID
 	r.Reason = "already applied as " + outcome
+	if reason != "" {
+		r.Reason += ": " + reason
+	}
+	// The node may have lost the first answer: give it the official values
+	// again.
+	r.Applied = appliedFrom(by, sid, num, data)
 	return r, true, nil
 }
 
@@ -648,9 +857,12 @@ func lockResource(ctx context.Context, tx pgx.Tx, resourceType, resourceID strin
 }
 
 // applyChange writes the new authoritative revision and appends to the log.
+//
+// applied, when set, is the owning service's result; it is stored on the log
+// entry so pulls carry the official id and number.
 func applyChange(
 	ctx context.Context, tx pgx.Tx, nodeID string,
-	ch models.Change, current models.Resource, exists bool,
+	ch models.Change, current models.Resource, exists bool, applied *models.Applied,
 ) (revision int64, cursor int64, err error) {
 	payload := ch.Payload
 	if len(payload) == 0 {
@@ -686,14 +898,38 @@ func applyChange(
 	if err != nil {
 		return 0, 0, err
 	}
+	var by, sid, num, data any
+	if applied != nil {
+		by, sid, num = applied.By, nullableString(applied.ServerID), nullableString(applied.Number)
+		if len(applied.Data) > 0 {
+			data = string(applied.Data)
+		}
+	}
 	err = tx.QueryRow(ctx, `
 		INSERT INTO federation_log
-		    (resource_type, resource_id, op, revision, payload, origin_node_id, scope, schema_version)
-		VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7::jsonb, $8)
+		    (resource_type, resource_id, op, revision, payload, origin_node_id, scope, schema_version,
+		     change_id, applied_by, server_id, official_number, applied_data)
+		VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7::jsonb, $8, $9, $10, $11, $12, $13::jsonb)
 		RETURNING cursor`,
 		ch.ResourceType, ch.ResourceID, string(ch.Op), revision, payload, nodeID,
-		string(scope), schemaVersionOrOne(ch.SchemaVersion)).Scan(&cursor)
-	return revision, cursor, err
+		string(scope), schemaVersionOrOne(ch.SchemaVersion),
+		nullableString(ch.ChangeID), by, sid, num, data).Scan(&cursor)
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := notifyLogWritten(ctx, tx, cursor); err != nil {
+		return 0, 0, err
+	}
+	return revision, cursor, nil
+}
+
+// notifyLogWritten wakes long-polling pulls. It runs in the transaction that
+// wrote the log row: Postgres delivers the notification only on commit, so a
+// waiter is never woken for a row it cannot yet read, and a rolled-back write
+// wakes no one. Every federation_log insert must call it.
+func notifyLogWritten(ctx context.Context, tx pgx.Tx, cursor int64) error {
+	_, err := tx.Exec(ctx, `SELECT pg_notify($1, $2)`, livepull.Channel, fmt.Sprint(cursor))
+	return err
 }
 
 func recordConflict(ctx context.Context, tx pgx.Tx, nodeID string, ch models.Change, current models.Resource) (string, error) {
@@ -714,12 +950,12 @@ func recordConflict(ctx context.Context, tx pgx.Tx, nodeID string, ch models.Cha
 		INSERT INTO federation_conflicts
 		    (resource_type, resource_id, node_id, change_id, op,
 		     base_revision, server_revision, node_payload, server_payload,
-		     scope, schema_version)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10::jsonb, $11)
+		     scope, schema_version, user_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10::jsonb, $11, $12)
 		RETURNING id`,
 		ch.ResourceType, ch.ResourceID, nodeID, ch.ChangeID, string(ch.Op),
 		ch.BaseRevision, current.Revision, nodePayload, serverPayload,
-		string(scope), schemaVersionOrOne(ch.SchemaVersion)).Scan(&id)
+		string(scope), schemaVersionOrOne(ch.SchemaVersion), nullableString(ch.UserID)).Scan(&id)
 	return id, err
 }
 
@@ -729,10 +965,11 @@ func recordChange(ctx context.Context, tx pgx.Tx, nodeID, changeID string, r mod
 		conflictID = r.ConflictID
 	}
 	_, err := tx.Exec(ctx, `
-		INSERT INTO federation_changes (node_id, change_id, outcome, revision, cursor, conflict_id)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO federation_changes (node_id, change_id, outcome, revision, cursor, conflict_id, reason, error_code)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (node_id, change_id) DO NOTHING`,
-		nodeID, changeID, string(r.Outcome), nullableInt(r.Revision), nullableInt(r.Cursor), conflictID)
+		nodeID, changeID, string(r.Outcome), nullableInt(r.Revision), nullableInt(r.Cursor), conflictID,
+		nullableString(r.Reason), nullableString(r.ErrorCode))
 	return err
 }
 
@@ -741,6 +978,32 @@ func nullableInt(v int64) any {
 		return nil
 	}
 	return v
+}
+
+func nullableString(v string) any {
+	if v == "" {
+		return nil
+	}
+	return v
+}
+
+// appliedFrom rebuilds an applier result from log columns; nil when the
+// entry was not applied through a service.
+func appliedFrom(by, sid, num *string, data []byte) *models.Applied {
+	if by == nil {
+		return nil
+	}
+	a := &models.Applied{By: *by}
+	if sid != nil {
+		a.ServerID = *sid
+	}
+	if num != nil {
+		a.Number = *num
+	}
+	if len(data) > 0 {
+		a.Data = json.RawMessage(data)
+	}
+	return a
 }
 
 // ---------------------------------------------------------------- pull
@@ -753,24 +1016,42 @@ func nullableInt(v int64) any {
 //
 // Entries the node itself authored are left out — a node has no use for its
 // own writes echoed back, and replaying them would make it re-apply edits it
-// already holds.
+// already holds — except those an owning service applied: they carry the
+// official id and number (and changeId, to match them to the node's own
+// command), which replace the node's provisional copy. Those reach their
+// origin whatever its scope.
 func (s *Store) Pull(ctx context.Context, after int64, limit int, nodeID string) ([]models.LogEntry, error) {
+	return s.PullScoped(ctx, after, limit, nodeID, "")
+}
+
+// PullScoped is Pull for a caller whose token carries a site claim. The
+// node's scope is then that site plus the rows an operator added through the
+// scope PUT; a claim row recorded for another site (the node has moved) is
+// ignored, so a site node never sees another site unless an operator says so.
+// An empty claimSite uses every scope row, as Pull does.
+func (s *Store) PullScoped(ctx context.Context, after int64, limit int, nodeID, claimSite string) ([]models.LogEntry, error) {
 	if nodeID == "" {
 		return nil, errors.New("pull: nodeID is required")
 	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT l.cursor, l.resource_type, l.resource_id, l.op, l.revision, l.payload,
-		       l.origin_node_id, l.applied_at, l.schema_version, l.scope
+		       l.origin_node_id, l.applied_at, l.schema_version, l.scope,
+		       COALESCE(l.change_id, ''), l.applied_by, l.server_id, l.official_number, l.applied_data
 		FROM federation_log l
 		WHERE l.cursor > $1
-		  AND l.origin_node_id <> $3
-		  AND EXISTS (
-		      SELECT 1 FROM federation_node_scope s
-		      WHERE s.node_id = $3
-		        AND (l.scope @> jsonb_build_object(s.scope_key, s.scope_value)
-		             OR (s.scope_value = '*' AND l.scope ? s.scope_key)))
+		  AND ((l.origin_node_id = $3 AND l.applied_by IS NOT NULL)
+		       OR (l.origin_node_id <> $3
+		           AND EXISTS (
+		               SELECT 1 FROM (
+		                   SELECT scope_key, scope_value FROM federation_node_scope
+		                   WHERE node_id = $3 AND ($4 = '' OR source = 'admin')
+		                   UNION ALL
+		                   SELECT 'site', $4 WHERE $4 <> ''
+		               ) s
+		               WHERE l.scope @> jsonb_build_object(s.scope_key, s.scope_value)
+		                  OR (s.scope_value = '*' AND l.scope ? s.scope_key))))
 		ORDER BY l.cursor
-		LIMIT $2`, after, limit, nodeID)
+		LIMIT $2`, after, limit, nodeID, claimSite)
 	if err != nil {
 		return nil, err
 	}
@@ -779,11 +1060,15 @@ func (s *Store) Pull(ctx context.Context, after int64, limit int, nodeID string)
 	for rows.Next() {
 		var e models.LogEntry
 		var op string
+		var by, sid, num *string
+		var data []byte
 		if err := rows.Scan(&e.Cursor, &e.ResourceType, &e.ResourceID, &op,
-			&e.Revision, &e.Payload, &e.OriginNodeID, &e.AppliedAt, &e.SchemaVersion, &e.Scope); err != nil {
+			&e.Revision, &e.Payload, &e.OriginNodeID, &e.AppliedAt, &e.SchemaVersion, &e.Scope,
+			&e.ChangeID, &by, &sid, &num, &data); err != nil {
 			return nil, err
 		}
 		e.Op = models.ChangeOp(op)
+		e.Applied = appliedFrom(by, sid, num, data)
 		out = append(out, e)
 	}
 	return out, rows.Err()
@@ -793,10 +1078,7 @@ func (s *Store) Pull(ctx context.Context, after int64, limit int, nodeID string)
 
 func (s *Store) ListConflicts(ctx context.Context, state string, limit int) ([]models.Conflict, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, resource_type, resource_id, node_id, change_id, op,
-		       base_revision, server_revision, node_payload, server_payload,
-		       state, resolution, COALESCE(resolved_by, ''), resolved_at, detected_at,
-		       schema_version, scope
+		SELECT `+conflictColumns+`
 		FROM federation_conflicts
 		WHERE ($1 = '' OR state = $1)
 		ORDER BY detected_at DESC
@@ -818,10 +1100,7 @@ func (s *Store) ListConflicts(ctx context.Context, state string, limit int) ([]m
 
 func (s *Store) GetConflict(ctx context.Context, id string) (models.Conflict, error) {
 	row := s.pool.QueryRow(ctx, `
-		SELECT id, resource_type, resource_id, node_id, change_id, op,
-		       base_revision, server_revision, node_payload, server_payload,
-		       state, resolution, COALESCE(resolved_by, ''), resolved_at, detected_at,
-		       schema_version, scope
+		SELECT `+conflictColumns+`
 		FROM federation_conflicts WHERE id = $1`, id)
 	c, err := scanConflict(row)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -830,6 +1109,12 @@ func (s *Store) GetConflict(ctx context.Context, id string) (models.Conflict, er
 	return c, err
 }
 
+// conflictColumns is the column list scanConflict expects, in order.
+const conflictColumns = `id, resource_type, resource_id, node_id, change_id, op,
+	base_revision, server_revision, node_payload, server_payload,
+	state, resolution, COALESCE(resolved_by, ''), resolved_at, detected_at,
+	schema_version, scope, COALESCE(user_id, '')`
+
 func scanConflict(r rowScanner) (models.Conflict, error) {
 	var c models.Conflict
 	var op, state string
@@ -837,7 +1122,7 @@ func scanConflict(r rowScanner) (models.Conflict, error) {
 	err := r.Scan(&c.ID, &c.ResourceType, &c.ResourceID, &c.NodeID, &c.ChangeID, &op,
 		&c.BaseRevision, &c.ServerRevision, &c.NodePayload, &c.ServerPayload,
 		&state, &resolution, &c.ResolvedBy, &c.ResolvedAt, &c.DetectedAt,
-		&c.SchemaVersion, &c.Scope)
+		&c.SchemaVersion, &c.Scope, &c.UserID)
 	c.Op = models.ChangeOp(op)
 	c.State = models.ConflictState(state)
 	if resolution != nil {
@@ -864,10 +1149,7 @@ func (s *Store) ResolveConflict(
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	row := tx.QueryRow(ctx, `
-		SELECT id, resource_type, resource_id, node_id, change_id, op,
-		       base_revision, server_revision, node_payload, server_payload,
-		       state, resolution, COALESCE(resolved_by, ''), resolved_at, detected_at,
-		       schema_version, scope
+		SELECT `+conflictColumns+`
 		FROM federation_conflicts WHERE id = $1 FOR UPDATE`, id)
 	c, err := scanConflict(row)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -893,6 +1175,7 @@ func (s *Store) ResolveConflict(
 			return models.Conflict{}, err
 		}
 		ch := models.Change{
+			ChangeID:      c.ChangeID,
 			ResourceType:  c.ResourceType,
 			ResourceID:    c.ResourceID,
 			Op:            c.Op,
@@ -900,8 +1183,14 @@ func (s *Store) ResolveConflict(
 			UpdatedAt:     time.Now().UTC(),
 			SchemaVersion: c.SchemaVersion,
 			Scope:         c.Scope,
+			UserID:        c.UserID,
+			NodeID:        c.NodeID,
 		}
-		if _, _, err := applyChange(ctx, tx, c.NodeID, ch, current, exists); err != nil {
+		applied, err := s.applyResolution(ctx, c, resolution, ch)
+		if err != nil {
+			return models.Conflict{}, err
+		}
+		if _, _, err := applyChange(ctx, tx, c.NodeID, ch, current, exists, applied); err != nil {
 			return models.Conflict{}, err
 		}
 	}
@@ -927,6 +1216,36 @@ func (s *Store) ResolveConflict(
 		return models.Conflict{}, err
 	}
 	return s.GetConflict(ctx, id)
+}
+
+// applyResolution sends a resolution in the node's favour to the owning
+// service, if the type has one. A final refusal comes back as the service's
+// *applier.Rejection and a temporary failure as ErrServiceUnavailable; either
+// way the conflict stays pending.
+//
+// The Idempotency-Key is the conflict id plus a hash of the payload sent:
+// retrying the same resolution replays, while a different merged payload
+// after a refusal is a new request rather than a reused key.
+func (s *Store) applyResolution(ctx context.Context, c models.Conflict, resolution models.Resolution, ch models.Change) (*models.Applied, error) {
+	ap, ok := s.Appliers.For(c.ResourceType)
+	if !ok {
+		return nil, nil
+	}
+	service := c.ResourceType
+	if reason := applierPrecheck(ch, service); reason != "" {
+		return nil, &applier.Rejection{Status: http.StatusUnprocessableEntity, Code: "NOT_APPLICABLE", Message: reason}
+	}
+	sum := sha256.Sum256(append([]byte(string(resolution)+"\x00"), ch.Payload...))
+	ch.ChangeID = "conflict:" + c.ID + ":" + hex.EncodeToString(sum[:8])
+	res, err := ap.Apply(ctx, ch)
+	if _, final := applier.AsRejection(err); final {
+		return nil, err
+	}
+	if err != nil {
+		slog.Warn("applier failed resolving conflict", "conflictId", c.ID, "resourceType", c.ResourceType, "err", err)
+		return nil, ErrServiceUnavailable
+	}
+	return &models.Applied{By: service, ServerID: res.ServerID, Number: res.Number, Data: res.Data}, nil
 }
 
 // ---------------------------------------------------------------- stats

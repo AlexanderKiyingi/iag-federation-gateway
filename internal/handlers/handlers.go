@@ -14,10 +14,13 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/alvor-technologies/iag-platform-go/apierr"
+	"github.com/iag/federation-gateway/internal/applier"
 	"github.com/iag/federation-gateway/internal/auth"
 	"github.com/iag/federation-gateway/internal/config"
 	"github.com/iag/federation-gateway/internal/events"
 	"github.com/iag/federation-gateway/internal/federation"
+	"github.com/iag/federation-gateway/internal/livepull"
+	"github.com/iag/federation-gateway/internal/middleware"
 	"github.com/iag/federation-gateway/internal/models"
 	"github.com/iag/federation-gateway/internal/outbox"
 	"github.com/iag/federation-gateway/internal/store"
@@ -32,6 +35,13 @@ type API struct {
 	// Policies is the per-resource-type conflict policy table. Nil means
 	// federation.DefaultPolicies.
 	Policies federation.Policies
+
+	// Live wakes long-polling pulls when the federation log grows. Nil means
+	// held pulls poll the log every livepull.FallbackPoll.
+	Live *livepull.Hub
+
+	// pullFn reads a page of the log. Nil means Store.Pull; tests swap it.
+	pullFn func(ctx context.Context, after int64, limit int, nodeID string) ([]models.LogEntry, error)
 
 	// getNode looks a node up for the ownership check. Nil means Store.GetNode;
 	// tests swap it out so the binding rules can be exercised without Postgres.
@@ -59,6 +69,9 @@ func callerPrincipal(c *gin.Context) string {
 // credentials releases the binding (DELETE /v1/nodes/:nodeId/owner) and lets
 // the node re-register.
 func (a *API) authorizeNode(c *gin.Context, nodeID string) bool {
+	if !nodeClaimAllows(c, nodeID) {
+		return false
+	}
 	principal := callerPrincipal(c)
 	if principal == "" {
 		return false
@@ -85,6 +98,21 @@ func (a *API) authorizeNode(c *gin.Context, nodeID string) bool {
 		return false
 	}
 	return true
+}
+
+// nodeClaimAllows enforces a site-node token's node_id claim: such a token
+// may register, push, pull and ack only as exactly that node. It writes a 403
+// and reports false for any other nodeId. Tokens without the claim (admins,
+// ordinary service clients) pass, and the ownership binding decides.
+func nodeClaimAllows(c *gin.Context, nodeID string) bool {
+	nc := middleware.NodeClaims(c)
+	if !nc.IsNode() || nc.NodeID == nodeID {
+		return true
+	}
+	apierr.WriteWith(c, http.StatusForbidden, apierr.CodeForbidden,
+		"this token was issued to node "+nc.NodeID+" and cannot act as another node",
+		gin.H{"tokenNodeId": nc.NodeID})
+	return false
 }
 
 func (a *API) policies() federation.Policies {
@@ -144,13 +172,17 @@ func (a *API) RegisterNode(c *gin.Context) {
 		apierr.BadRequest(c, "nodeId is required")
 		return
 	}
+	if !nodeClaimAllows(c, req.NodeID) {
+		return
+	}
 	principal := callerPrincipal(c)
 	if principal == "" {
 		return
 	}
+	// A site claim is recorded on the node and becomes its claim scope row.
 	node, err := a.Store.RegisterNode(c.Request.Context(), models.Node{
 		NodeID: req.NodeID, Name: strings.TrimSpace(req.Name), Kind: strings.TrimSpace(req.Kind),
-		OwnerPrincipal: principal,
+		OwnerPrincipal: principal, Site: middleware.NodeClaims(c).Site,
 	})
 	if errors.Is(err, store.ErrNodeOwnedByOther) {
 		apierr.Forbidden(c, "node is registered to a different principal")
@@ -380,7 +412,20 @@ func summarise(results []models.PushResult) map[string]int {
 	return out
 }
 
+// MaxPullWait is the longest a pull may be held open waiting for a change.
+const MaxPullWait = 60 * time.Second
+
+// deadlineGrace is added to a held pull's read and write deadlines on top of
+// the wait itself, for the final query and writing the response. It matches
+// the 30 s the server gives every other route.
+const deadlineGrace = 30 * time.Second
+
 // Pull returns log entries after a cursor, for the caller's own node.
+//
+// With wait=<seconds> (at most 60) and nothing new in the node's scope, the
+// request is held until a change the node may see is written or the wait
+// ends, then answered exactly as an immediate pull would be: an empty page on
+// timeout. A closed client stops the wait.
 func (a *API) Pull(c *gin.Context) {
 	after, err := strconv.ParseInt(c.DefaultQuery("cursor", "0"), 10, 64)
 	if err != nil || after < 0 {
@@ -398,6 +443,10 @@ func (a *API) Pull(c *gin.Context) {
 			limit = n
 		}
 	}
+	wait, ok := parseWait(c)
+	if !ok {
+		return
+	}
 	// nodeId is required: pulling is something a registered node does, and the
 	// caller must own the node it names (the store also uses it to leave the
 	// node's own writes out of the page).
@@ -410,8 +459,16 @@ func (a *API) Pull(c *gin.Context) {
 		return
 	}
 
-	entries, err := a.Store.Pull(c.Request.Context(), after, limit, nodeID)
+	if wait > 0 {
+		wait = a.extendDeadlines(c, wait)
+	}
+	entries, err := a.pullWaiting(c.Request.Context(), after, limit, nodeID, middleware.NodeClaims(c).Site, wait)
 	if err != nil {
+		if c.Request.Context().Err() != nil {
+			// The client went away; there is no one to answer.
+			c.Abort()
+			return
+		}
 		apierr.Internal(c, "pull failed")
 		return
 	}
@@ -426,6 +483,101 @@ func (a *API) Pull(c *gin.Context) {
 		// hasMore lets a node keep pulling without guessing from a short page.
 		"hasMore": len(entries) == limit,
 	})
+}
+
+// parseWait reads wait=<seconds>. Values above the maximum are clamped to it.
+func parseWait(c *gin.Context) (time.Duration, bool) {
+	v := strings.TrimSpace(c.Query("wait"))
+	if v == "" {
+		return 0, true
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		apierr.BadRequest(c, "wait must be a whole number of seconds from 0 to 60")
+		return 0, false
+	}
+	d := time.Duration(n) * time.Second
+	if d > MaxPullWait {
+		d = MaxPullWait
+	}
+	return d, true
+}
+
+// extendDeadlines lifts this request's read and write deadlines past the wait.
+// The server's own ReadTimeout and WriteTimeout stay at 30 s for every other
+// route; only a held pull gets longer. The read deadline matters too: when it
+// passes during a handler, net/http's background read fails and cancels the
+// request context, which would end the wait early.
+//
+// If the connection does not support per-request deadlines, the wait is cut
+// to fit inside the server's timeouts instead.
+func (a *API) extendDeadlines(c *gin.Context, wait time.Duration) time.Duration {
+	rc := http.NewResponseController(c.Writer)
+	until := time.Now().Add(wait + deadlineGrace)
+	errW := rc.SetWriteDeadline(until)
+	errR := rc.SetReadDeadline(until)
+	if errW == nil && errR == nil {
+		return wait
+	}
+	limit := a.Cfg.WriteTimeout
+	if a.Cfg.ReadTimeout > 0 && (limit <= 0 || a.Cfg.ReadTimeout < limit) {
+		limit = a.Cfg.ReadTimeout
+	}
+	if limit <= 0 {
+		return wait
+	}
+	capped := limit - 5*time.Second
+	if capped < 0 {
+		capped = 0
+	}
+	if wait > capped {
+		slog.Warn("per-request deadlines unsupported; shortening pull wait", "requested", wait, "capped", capped,
+			"writeErr", errW, "readErr", errR)
+		return capped
+	}
+	return wait
+}
+
+// pullWaiting reads the node's page and, while it is empty, waits for the log
+// to grow (or polls, if the listener is down) until wait has passed.
+//
+// claimSite is the token's site claim: the node then sees that site plus the
+// scope rows an operator added, never another site on its own say-so.
+func (a *API) pullWaiting(ctx context.Context, after int64, limit int, nodeID, claimSite string, wait time.Duration) ([]models.LogEntry, error) {
+	pull := a.pullFn
+	if pull == nil {
+		pull = func(ctx context.Context, after int64, limit int, nodeID string) ([]models.LogEntry, error) {
+			return a.Store.PullScoped(ctx, after, limit, nodeID, claimSite)
+		}
+	}
+	if wait <= 0 {
+		return pull(ctx, after, limit, nodeID)
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		// Take the wake-up channel before reading, so a change that commits
+		// between the read and the select still wakes this request.
+		changed := a.Live.Changed()
+		entries, err := pull(ctx, after, limit, nodeID)
+		if err != nil || len(entries) > 0 {
+			return entries, err
+		}
+		var poll <-chan time.Time
+		if !a.Live.Listening() {
+			poll = time.After(livepull.FallbackPoll)
+		}
+		select {
+		case <-changed:
+		case <-poll:
+		case <-timer.C:
+			return entries, nil
+		case <-a.Live.Stopped():
+			return entries, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 type ackRequest struct {
@@ -538,6 +690,21 @@ func (a *API) ResolveConflict(c *gin.Context) {
 		resolution, req.Payload, auth.ActorName(c), a.Outbox)
 	if errors.Is(err, store.ErrNotFound) {
 		apierr.NotFound(c, "conflict not found")
+		return
+	}
+	// The owning service refused the resolution, or could not take it now.
+	// Either way the conflict stays pending; say which.
+	if rej, ok := applier.AsRejection(err); ok {
+		code := rej.Code
+		if code == "" {
+			code = apierr.CodeValidation
+		}
+		apierr.WriteWith(c, http.StatusUnprocessableEntity, code, rej.Message, gin.H{"conflictState": "pending"})
+		return
+	}
+	if errors.Is(err, store.ErrServiceUnavailable) {
+		apierr.Write(c, http.StatusServiceUnavailable, apierr.CodeServiceUnavailable,
+			"the owning service could not take the resolution now; the conflict is still pending, try again")
 		return
 	}
 	if err != nil {
