@@ -161,6 +161,21 @@ id for a service account (`client:<client_id>`), otherwise its subject
 - A verified token with neither a subject nor a client id cannot register or
   sync (`403`).
 
+**Site-node tokens.** iag-authentication issues each enrolled site node a
+token with `node_id` (e.g. `DEPOT-1`) and `site` (e.g. `KAM-01`) claims
+(`internal/platformauth.NodeClaims`).
+
+- With `node_id`, register, push, pull and ack must name exactly that node; any
+  other `nodeId` gets `403`. The ownership binding above still applies too.
+- With `site`, registration records it on the node (`site`) and writes it as
+  the node's **claim** scope row (`source: "claim"`), replacing an earlier
+  claim row. Operator rows from the scope PUT have `source: "admin"` and are
+  never touched by registration; the PUT replaces only admin rows.
+- A pull with a `site` claim sees that site plus the operator's admin rows,
+  nothing else: a claim row left over for another site is ignored.
+- Tokens without `node_id` (admins, existing service clients) behave as before,
+  and a pull without a `site` claim uses every scope row.
+
 ### Node scope
 
 A node receives on pull only the changes for its own scope. Its scope is a set
@@ -203,7 +218,8 @@ a change without them is rejected, because it could never be delivered.
 ```
 
 Each change gets its own result: `applied`, `duplicate`, `conflict_resolved`,
-`conflict_pending`, `rejected`, `upgrade_required` or `held_out_of_order`. A push is a batch for transport efficiency,
+`conflict_pending`, `rejected`, `upgrade_required`, `server_behind`,
+`held_out_of_order`, `retry_later` or `held_for_parent`. A push is a batch for transport efficiency,
 **not** an atomic unit — one parked conflict must not roll back the changes
 that merged cleanly, so partial success is the normal outcome.
 
@@ -238,6 +254,57 @@ The operator is recorded on the node (`seqSetBy`, `seqSetAt`) and in a
 `federation.node.seq_set` outbox event with the previous and new values.
 Lowering it is safe for resends: replay is keyed on `changeId`, so an already
 settled change is still answered `duplicate`.
+
+### Appliers: applying a change in its owning service
+
+A resource type can name its owning service in the policy table
+(`internal/federation/policy.go`, `Applier: &applier.Spec{…}`). A change of
+that type that the gateway decides to apply is then sent to the service's
+normal API before it counts as applied, so the service's own validation,
+numbering, postings and events run as for an online user. Types without an
+applier keep the old behaviour: the gateway's central store only. No type in
+the shipped table has one yet.
+
+The call is `Method` (default `POST`) to `$<BaseURLEnv><Path>` (`{resourceId}`
+and `{resourceType}` are filled in), with the change's payload as the body and:
+
+- `Authorization: Bearer <the gateway's own service token>` for the spec's
+  `Audience` (`SERVICE_CLIENT_ID` / `SERVICE_CLIENT_SECRET`, `AUTH_TOKEN_URL`);
+- `X-On-Behalf-Of: <userId>` from the change (required for these types);
+- `Idempotency-Key: <changeId>`, so a resend after a lost answer replays;
+- `X-Node-Id: <the pushing node>`.
+
+The service's `id` (or `IDField`) and `NumberField` are read from the
+response (also under a `data` envelope). What happens next:
+
+| Service answer | Outcome | Seq | Recorded |
+|---|---|---|---|
+| 2xx | `applied`, with `applied: {by, serverId, number, data}` | used | yes; the log entry carries the values |
+| other 4xx (validation, business conflict, structured 404) | `rejected`, `reason` = service message, `errorCode` = service code | used | yes |
+| 5xx, network, timeout, 401/403, 408/425/429, 409 `IDEMPOTENCY_IN_PROGRESS`, bare 404 | `retry_later` | **not** used; later changes from the node are held | no |
+
+A rejected change shows the service's own code and message, never a raw body
+(an unstructured 4xx gets a generic message). Pulled entries carry `changeId`
+and `applied`, and an entry applied by a service is also returned to its
+**origin** node (whatever its scope), so it can swap its provisional id and
+number for the official ones. A resent `changeId` is answered `duplicate` with
+the same values, without calling the service again.
+
+Deletes of an applier type, and changes without `userId`, are rejected.
+
+**Parent/child.** A change may carry `parentChangeId` (an earlier change from
+the same node). If the parent was rejected (or parked and then resolved
+`keep_server`), the child is `rejected` with reason `parent_rejected`. If the
+parent has not settled yet (not received, or parked as a conflict), the child
+is `held_for_parent`: not recorded, seq not used, resend later.
+
+**Time budget.** A push settles changes for at most 20 s; changes it does not
+reach in time get `retry_later` (the first change is always attempted).
+
+**Conflicts.** Resolving a parked change of an applier type `keep_node` or
+`merged` calls the service as the parked change's user. A refusal answers
+`422` with the service's code and message, a temporary failure `503`; the
+conflict stays pending either way.
 
 ### Live pull (long-poll)
 
@@ -280,6 +347,8 @@ Target: a change pushed by one node reaches a connected node in well under
 | `MAX_PUSH_BATCH` / `MAX_PULL_BATCH` | `200` / `500` | Bounds lock-hold and response size |
 | `AUTO_MIGRATE` | `true` | Must be `false` in production |
 | `EVENT_BUS_ENABLED`, `KAFKA_BROKERS` | off | Events drop silently when disabled |
+| `APPLIER_TIMEOUT_SECONDS` | `15` | One call to an owning service; 1–20 |
+| each applier's `BaseURLEnv` (e.g. `WAREHOUSE_API_URL`) | — | Required once a type in the policy table declares that applier; the boot fails without it. None are declared yet |
 
 ## Tests
 
@@ -316,5 +385,14 @@ deployed (`go run ./cmd/migrate`, or the SQL file by hand).
   `federation_nodes.last_push_seq` (+ `seq_set_by`, `seq_set_at`), and `scope` + `schema_version` on
   `federation_log` and `federation_conflicts`. Log entries from before it have
   an empty scope and are no longer handed out by pull.
+- `0004_applier_results` adds `change_id`, `applied_by`, `server_id`,
+  `official_number`, `applied_data` to `federation_log`, `reason` and
+  `error_code` to `federation_changes`, and `user_id` to
+  `federation_conflicts`. All nullable; apply before deploying the appliers
+  code (push, pull and replays read and write them).
+- `0005_node_site_claim` adds `federation_nodes.site` and
+  `federation_node_scope.source` (`admin` | `claim`, existing rows `admin`).
+  Apply before deploying the node-claim code (node and scope queries read
+  them).
 
 Registry: [`subrepos.json`](../../subrepos.json)

@@ -113,7 +113,7 @@ func TestNodeScopeAdmin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("set: %v", err)
 	}
-	want := []models.ScopeTag{{Key: "dept", Value: "fleet"}, {Key: "site", Value: "KAM-01"}}
+	want := []models.ScopeTag{{Key: "dept", Value: "fleet", Source: "admin"}, {Key: "site", Value: "KAM-01", Source: "admin"}}
 	if len(set) != 2 || set[0] != want[0] || set[1] != want[1] {
 		t.Fatalf("set returned %v, want %v (normalised, de-duplicated, sorted)", set, want)
 	}
