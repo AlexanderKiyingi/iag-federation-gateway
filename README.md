@@ -377,9 +377,11 @@ the operator seq endpoint, and the per-type policies.
 
 ## Migrations
 
-`AUTO_MIGRATE` must be `false` in production, so each new file in
-`db/migrations` is applied out of band **before** the code that needs it is
-deployed (`go run ./cmd/migrate`, or the SQL file by hand).
+`AUTO_MIGRATE` must be `false` in production. The image's entrypoint
+(`scripts/docker-entrypoint.sh`) runs `/app/migrate` before the gateway starts,
+so a deploy applies its own migrations; if one fails, the container does not
+start and the previous build keeps serving. To run them by hand:
+`go run ./cmd/migrate`.
 
 - `0003_scope_seq_schema_version` adds `federation_node_scope`,
   `federation_nodes.last_push_seq` (+ `seq_set_by`, `seq_set_at`), and `scope` + `schema_version` on

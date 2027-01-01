@@ -31,7 +31,8 @@ ARG VERSION=dev
 # `COPY . .` restored go.mod from the build context, which still carries the
 # meta-repo-only replace path. Re-apply the vendored replace before build.
 RUN go mod edit -replace=github.com/alvor-technologies/iag-platform-go=${PLATFORM_GO_DEP} \
-    && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /federation-gateway .
+    && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /federation-gateway . \
+    && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /federation-migrate ./cmd/migrate
 
 FROM base AS build-monorepo
 COPY --from=platform-go-copy ${PLATFORM_GO_DEP} ${PLATFORM_GO_DEP}
@@ -42,12 +43,16 @@ RUN go mod edit -replace=github.com/alvor-technologies/iag-platform-go=${PLATFOR
 COPY edge/federation-gateway/ .
 ARG VERSION=dev
 RUN go mod edit -replace=github.com/alvor-technologies/iag-platform-go=${PLATFORM_GO_DEP} \
-    && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /federation-gateway .
+    && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /federation-gateway . \
+    && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /federation-migrate ./cmd/migrate
 
 FROM alpine:3.21 AS monorepo
 RUN apk add --no-cache ca-certificates tzdata wget
 WORKDIR /app
 COPY --from=build-monorepo /federation-gateway /app/federation-gateway
+COPY --from=build-monorepo /federation-migrate /app/migrate
+COPY edge/federation-gateway/scripts/docker-entrypoint.sh /app/docker-entrypoint.sh
+RUN chmod +x /app/docker-entrypoint.sh
 ENV PORT=4021 \
     GIN_MODE=release \
     LOG_FORMAT=json \
@@ -56,12 +61,15 @@ EXPOSE 4021
 HEALTHCHECK --interval=15s --timeout=5s --start-period=25s --retries=5 \
   CMD wget -q -O /dev/null http://127.0.0.1:4021/ready || exit 1
 USER nobody
-ENTRYPOINT ["/app/federation-gateway"]
+ENTRYPOINT ["/app/docker-entrypoint.sh"]
 
 FROM alpine:3.21 AS standalone
 RUN apk add --no-cache ca-certificates tzdata wget
 WORKDIR /app
 COPY --from=build-standalone /federation-gateway /app/federation-gateway
+COPY --from=build-standalone /federation-migrate /app/migrate
+COPY scripts/docker-entrypoint.sh /app/docker-entrypoint.sh
+RUN chmod +x /app/docker-entrypoint.sh
 ENV PORT=4021 \
     GIN_MODE=release \
     LOG_FORMAT=json \
@@ -70,4 +78,4 @@ EXPOSE 4021
 HEALTHCHECK --interval=15s --timeout=5s --start-period=25s --retries=5 \
   CMD wget -q -O /dev/null http://127.0.0.1:4021/ready || exit 1
 USER nobody
-ENTRYPOINT ["/app/federation-gateway"]
+ENTRYPOINT ["/app/docker-entrypoint.sh"]
