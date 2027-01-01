@@ -40,13 +40,13 @@ func main() {
 
 	cfg, err := config.Load()
 	if err != nil {
-		slog.Error("config", "err", err)
+		slog.Error("config: "+err.Error(), "err", err)
 		os.Exit(1)
 	}
 	// The per-type policy table is code; a bad entry must stop the boot rather
 	// than change merge behaviour quietly.
 	if err := federation.DefaultPolicies.Validate(); err != nil {
-		slog.Error("conflict policy table", "err", err)
+		slog.Error("conflict policy table: "+err.Error(), "err", err)
 		os.Exit(1)
 	}
 	if v := strings.TrimSpace(os.Getenv("CONFLICT_STRATEGY")); v != "" {
@@ -76,14 +76,14 @@ func main() {
 	pool, err := db.Connect(connectCtx, cfg.DatabaseURL)
 	cancel()
 	if err != nil {
-		slog.Error("connect postgres", "err", err)
+		slog.Error("connect postgres: "+err.Error(), "err", err)
 		os.Exit(1)
 	}
 	defer pool.Close()
 
 	if cfg.AutoMigrate {
 		if err := autoMigrate(context.Background(), pool); err != nil {
-			slog.Error("auto-migrate failed; refusing to serve", "err", err)
+			slog.Error("auto-migrate failed; refusing to serve: "+err.Error(), "err", err)
 			os.Exit(1)
 		}
 	} else {
@@ -109,7 +109,7 @@ func main() {
 			}), nil
 		}, cfg.ApplierTimeout)
 	if err != nil {
-		slog.Error("appliers", "err", err)
+		slog.Error("appliers: "+err.Error(), "err", err)
 		os.Exit(1)
 	}
 	st.Appliers = appliers

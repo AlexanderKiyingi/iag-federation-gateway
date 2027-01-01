@@ -20,6 +20,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	fgpool "github.com/iag/federation-gateway/internal/db"
+
 	fgdb "github.com/iag/federation-gateway/db"
 	"github.com/iag/federation-gateway/internal/migrate"
 )
@@ -61,7 +63,11 @@ func URL(t *testing.T, suffix string) string {
 func Pool(t *testing.T, suffix string) *pgxpool.Pool {
 	t.Helper()
 	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, URL(t, suffix))
+	cfg, err := fgpool.PoolConfig(URL(t, suffix))
+	if err != nil {
+		t.Fatalf("pool config: %v", err)
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
